@@ -1,0 +1,94 @@
+name: Crossover roster build
+
+# Builds Melee Unlocked's game library (melee_game.dll) and host (melee_source.exe) with the crossover
+# roster (roster/roster-repo.patch over this tree, roster/roster-native.patch over the prepared game
+# sources) and publishes both as the latest-roster release. Code only: no game data, no models.
+
+on:
+  push:
+    branches: [main]
+    paths: ['roster/**', '.github/workflows/roster-build.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Keep line endings as committed
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-python
+            mingw-w64-x86_64-binutils
+
+      - name: Apply the roster to the tree
+        run: git apply --whitespace=nowarn roster/roster-repo.patch
+
+      - name: Prepare the decomp sources
+        run: |
+          python tools/prepare_native_sources.py
+          git -C sourceport/extern/melee apply --whitespace=nowarn ../../../roster/roster-native.patch
+
+      - name: Build melee_game.dll
+        run: |
+          gcc --version | head -1
+          cmake -S sourceport/game -B build-game -G Ninja -DMELEE_CPU_BASELINE=AVX2 \
+            -DCMAKE_BUILD_TYPE=Release -DYOUGAME_AGENT_TEST_HOOK=OFF -DYOUGAME_RANKED_BRANCH=ON \
+            -DMELEE_DOUBLES=ON -DMELEE_SQUAD_STRIKE=ON
+          cmake --build build-game --target melee_game --parallel
+          nm build-game/melee_game.dbg 2>/dev/null | grep -c mu_roster || nm build-game/melee_game.dll | grep -c mu_roster || true
+          ls -la build-game/melee_game.dll
+
+      - name: Build the host (MSVC)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $gen = Join-Path $env:RUNNER_TEMP 'port-gen'
+          python tools/gen_port_headers.py $gen --windows-stubs
+          if ($LASTEXITCODE) { exit 1 }
+          cmake -S . -B build-host -G "Visual Studio 17 2022" -A x64 -DMELEE_BUILD_EXPERIMENTAL_PORT=ON `
+            "-DPORT_GEN=$gen" -DMELEE_CPU_BASELINE=AVX2 -DYOUGAME_AGENT_TEST_HOOK=OFF `
+            -DYOUGAME_RANKED_BRANCH=ON -DMELEE_DOUBLES=ON -DMELEE_SQUAD_STRIKE=ON -DMELEE_ENABLE_DLSS5=ON
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build-host --config Release --target melee_source --parallel -- `
+            /p:UseMultiToolTask=true /p:EnforceProcessCountAcrossBuilds=true
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item build-host/port/Release/melee_source.exe build-game/melee_source.exe
+          Get-Item build-game/melee_source.exe | Format-List Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: melee-roster-win64
+          path: |
+            build-game/melee_game.dll
+            build-game/melee_game.snapexcl
+            build-game/melee_source.exe
+
+      - name: Publish latest-roster
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest-roster --yes --cleanup-tag 2>$null
+          $files = @('build-game/melee_game.dll', 'build-game/melee_source.exe')
+          if (Test-Path build-game/melee_game.snapexcl) { $files += 'build-game/melee_game.snapexcl' }
+          gh release create latest-roster @files --title "Crossover roster build" --notes "melee_game.dll and melee_source.exe with the crossover roster. Code only." --target $env:GITHUB_SHA
