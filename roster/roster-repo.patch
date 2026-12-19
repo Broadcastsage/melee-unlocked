@@ -1,9 +1,9 @@
 diff --git a/sourceport/game/shim/mu_roster.c b/sourceport/game/shim/mu_roster.c
 new file mode 100644
-index 0000000..16c59d4
+index 0000000..49884be
 --- /dev/null
 +++ b/sourceport/game/shim/mu_roster.c
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,533 @@
 +/* Crossover roster: extra characters picked from pages of tiles beside the character select grid.
 + *
 + * Each roster character plays as a retail fighter (its "base": that fighter's moveset, hitboxes,
@@ -26,6 +26,14 @@ index 0000000..16c59d4
 +#include <melee/ft/fighter.h>
 +#include <melee/ft/types.h>
 +#include <sysdolphin/baselib/sislib.h>
++#include <sysdolphin/baselib/archive.h>
++#include <sysdolphin/baselib/gobj.h>
++#include <sysdolphin/baselib/gobjgxlink.h>
++#include <sysdolphin/baselib/gobjobject.h>
++#include <sysdolphin/baselib/gobjplink.h>
++#include <sysdolphin/baselib/jobj.h>
++#include <sysdolphin/baselib/tobj.h>
++#include <melee/pl/player.h>
 +
 +int snprintf(char* dst, __SIZE_TYPE__ size, const char* format, ...);
 +int mu_online_active(void);
@@ -44,6 +52,19 @@ index 0000000..16c59d4
 +static u8 roster_store[MU_ROSTER_STORE] __attribute__((aligned(32)));
 +static u32 roster_store_used;
 +static char roster_text[32768];
++/* Each character's pictures, Mods/Roster/<id>_ui.dat (tools/roster ui.py): "roster_icon_joint", a
++ * textured quad for its tile; "roster_portrait", the picture in the player's box; "roster_stock", its
++ * stock icon. Read on demand into a store of their own (also inside the image), parsed once each. */
++#define MU_ROSTER_UI_STORE (320u << 10)
++#define MU_ROSTER_UI_CACHE 24
++static u8 roster_ui_store[MU_ROSTER_UI_STORE] __attribute__((aligned(32)));
++static u32 roster_ui_used;
++static struct {
++    int index;
++    int ok;
++    HSD_Archive archive;
++} roster_ui_cache[MU_ROSTER_UI_CACHE];
++static int roster_ui_n;
 +
 +/* Mods/Roster/<name> beside the game, read whole into dst (at most cap bytes); its length, or 0. */
 +static u32 roster_read(const char* name, void* dst, u32 cap)
@@ -71,9 +92,16 @@ index 0000000..16c59d4
 +    return n;
 +}
 +
++static void roster_ui_reset(void)
++{
++    roster_ui_used = 0;
++    roster_ui_n = 0;
++}
++
 +void mu_roster_store_reset(void)
 +{
 +    roster_store_used = 0;
++    roster_ui_reset();
 +}
 +
 +/* A roster model read into the store for this scene, NULL when missing or when the store is full. */
@@ -276,6 +304,52 @@ index 0000000..16c59d4
 +    return index >= 0 && index < roster_n ? roster[index].name : "";
 +}
 +
++/* A character's pictures file, parsed (NULL when it has none or the store is full). */
++static HSD_Archive* roster_ui(int index)
++{
++    char name[64];
++    u32 at, n;
++    int i;
++    if (index < 0 || index >= roster_n) return NULL;
++    for (i = 0; i < roster_ui_n; i++) {
++        if (roster_ui_cache[i].index == index) return roster_ui_cache[i].ok ? &roster_ui_cache[i].archive : NULL;
++    }
++    if (roster_ui_n >= MU_ROSTER_UI_CACHE) return NULL;
++    i = roster_ui_n++;
++    roster_ui_cache[i].index = index;
++    roster_ui_cache[i].ok = 0;
++    snprintf(name, sizeof name, "%s_ui.dat", roster[index].id);
++    at = (roster_ui_used + 31u) & ~31u;
++    if (at >= MU_ROSTER_UI_STORE) return NULL;
++    n = roster_read(name, roster_ui_store + at, MU_ROSTER_UI_STORE - at);
++    if (n < 0x20 || HSD_ArchiveParse(&roster_ui_cache[i].archive, roster_ui_store + at, n) != 0) return NULL;
++    roster_ui_used = at + n;
++    roster_ui_cache[i].ok = 1;
++    return &roster_ui_cache[i].archive;
++}
++
++static void* roster_ui_symbol(int index, const char* symbol)
++{
++    HSD_Archive* a = roster_ui(index);
++    return a != NULL ? HSD_ArchiveGetPublicAddress(a, symbol) : NULL;
++}
++
++/* The picture for a player's box on the select screen: their roster pick's, or NULL. */
++HSD_ImageDesc* mu_roster_portrait(int player)
++{
++    const int r = mu_roster_pick(player);
++    return r >= 0 ? roster_ui_symbol(r, "roster_portrait") : NULL;
++}
++
++/* The stock icon of a player's fighter in a match: their roster pick's, on its base; or NULL. */
++HSD_ImageDesc* mu_roster_stock(int player)
++{
++    const int r = mu_roster_pick(player);
++    if (r < 0 || player < 0 || player >= MU_ROSTER_SLOTS) return NULL;
++    if ((int) Player_GetPlayerCharacter(player) != roster[r].ckind) return NULL;
++    return roster_ui_symbol(r, "roster_stock");
++}
++
 +/* The model file a fighter is drawn with, "<id>.dat", or NULL: only the player's picked
 + * roster character, only on its base fighter (Zelda after Sheik transforms, for one, is not). */
 +const char* mu_roster_skin_file(int player, int ftkind)
@@ -290,19 +364,21 @@ index 0000000..16c59d4
 +/* ---- the select screen's tiles ----
 + * Five tiles in each strip beside the grid (x -34.8 .. -31.4 and 30.6 .. 34.7, from y 20 down to
 + * -0.6, the icon rows' span), and under each strip a page tile: left goes back, right goes on. */
-+#define TILE_L_L (-34.8f)
-+#define TILE_L_R (-31.4f)
-+#define TILE_R_L 30.6f
-+#define TILE_R_R 34.7f
++#define TILE_L_L (-34.9f)
++#define TILE_L_R (-31.0f)
++#define TILE_R_L 30.7f
++#define TILE_R_R 34.6f
 +#define TILE_TOP 20.0f
-+#define TILE_H 3.92f
-+#define TILE_GAP 0.25f
++#define TILE_H 3.42f
++#define TILE_GAP 0.75f
 +#define PAGE_U (-1.0f)
 +#define PAGE_D (-3.8f)
 +#define TILE_FONT_X 0.022f
 +#define TILE_FONT_Y 0.024f
 +
 +static HSD_Text* tile_text[MU_ROSTER_PER_PAGE + 2];
++static HSD_GObj* tile_icon[MU_ROSTER_PER_PAGE];
++static float tile_z;
 +
 +static void tile_rect(int t, float* l, float* r, float* u, float* d)
 +{
@@ -330,6 +406,34 @@ index 0000000..16c59d4
 +        HSD_SisLib_803A70A0(tile_text[t], 1, (char*) (r < roster_n ? roster[r].line2 : " "));
 +        tile_text[t]->hidden = r >= roster_n;
 +    }
++    /* the page's pictures: each tile's icon from its character's file, the name box where it has none */
++    for (t = 0; t < MU_ROSTER_PER_PAGE; t++) {
++        if (tile_icon[t] != NULL) {
++            HSD_GObjFree(tile_icon[t]);
++            tile_icon[t] = NULL;
++        }
++    }
++    roster_ui_reset();
++    for (t = 0; t < MU_ROSTER_PER_PAGE; t++) {
++        const int r = roster_page * MU_ROSTER_PER_PAGE + t;
++        HSD_Joint* joint = r < roster_n ? roster_ui_symbol(r, "roster_icon_joint") : NULL;
++        HSD_JObj* jobj;
++        HSD_GObj* gobj;
++        float l, rr, u, d;
++        if (joint == NULL || tile_text[t] == NULL) continue;
++        jobj = HSD_JObjLoadJoint(joint);
++        if (jobj == NULL) continue;
++        tile_rect(t, &l, &rr, &u, &d);
++        jobj->translate.x = (l + rr) * 0.5f;
++        jobj->translate.y = (u + d) * 0.5f;
++        jobj->translate.z = tile_z;
++        HSD_JObjSetMtxDirty(jobj);
++        gobj = GObj_Create(4, 5, 0x80);
++        HSD_GObjObject_80390A70(gobj, HSD_GObj_JObjKind, jobj);
++        GObj_SetupGXLink(gobj, HSD_GObj_JObjCallback, 1, 0x80);
++        tile_icon[t] = gobj;
++        tile_text[t]->hidden = 1;
++    }
 +    snprintf(buf, sizeof buf, "%d/%d", roster_page + 1, roster_pages());
 +    if (tile_text[MU_ROSTER_PER_PAGE] != NULL) HSD_SisLib_803A70A0(tile_text[MU_ROSTER_PER_PAGE], 1, buf);
 +    if (tile_text[MU_ROSTER_PER_PAGE + 1] != NULL) HSD_SisLib_803A70A0(tile_text[MU_ROSTER_PER_PAGE + 1], 1, buf);
@@ -341,6 +445,9 @@ index 0000000..16c59d4
 +{
 +    int t;
 +    memset(tile_text, 0, sizeof tile_text);
++    memset(tile_icon, 0, sizeof tile_icon);   /* the screen before freed its objects with it */
++    tile_z = z;
++    roster_ui_reset();
 +    mu_roster_set_enabled(vs && !mu_online_active());
 +    if (!roster_enabled || mu_roster_count() <= 0) return;
 +    if (roster_page >= roster_pages()) roster_page = 0;
