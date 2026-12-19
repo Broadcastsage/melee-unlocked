@@ -1,9 +1,9 @@
 diff --git a/sourceport/game/shim/mu_roster.c b/sourceport/game/shim/mu_roster.c
 new file mode 100644
-index 0000000..c119195
+index 0000000..09c77de
 --- /dev/null
 +++ b/sourceport/game/shim/mu_roster.c
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,553 @@
 +/* Crossover roster: extra characters picked from pages of the character select grid (D-pad left / right).
 + *
 + * Each roster character plays as a retail fighter (its "base": that fighter's moveset, hitboxes,
@@ -391,7 +391,6 @@ index 0000000..c119195
 +static float slot_l[MU_ROSTER_PER_PAGE], slot_r[MU_ROSTER_PER_PAGE];
 +static float slot_u[MU_ROSTER_PER_PAGE], slot_d[MU_ROSTER_PER_PAGE];
 +static int slot_n;
-+static HSD_Text* tile_text[MU_ROSTER_PER_PAGE];
 +static HSD_GObj* tile_icon[MU_ROSTER_PER_PAGE];
 +static HSD_Text* page_text;
 +static float tile_z;
@@ -441,13 +440,9 @@ index 0000000..c119195
 +        HSD_JObj* jobj;
 +        HSD_GObj* gobj;
 +        float x, y;
-+        if (tile_text[t] == NULL) continue;
-+        HSD_SisLib_803A70A0(tile_text[t], 0, (char*) (r >= 0 ? roster[r].line1 : " "));
-+        HSD_SisLib_803A70A0(tile_text[t], 1, (char*) (r >= 0 ? roster[r].line2 : " "));
-+        tile_text[t]->hidden = r < 0;
 +        if (r < 0) continue;
-+        /* the tile's picture, from the character's icon file (its pictures file in older folders);
-+         * the name box where it has none */
++        /* the tile's picture, from the character's icon file (its pictures file in older folders).
++         * No text per slot: the screen's text heap is small (25 more boxes ran it out). */
 +        {
 +            HSD_Archive* a = roster_ui_file(r, 1);
 +            if (a == NULL) a = roster_ui(r);
@@ -465,7 +460,6 @@ index 0000000..c119195
 +        HSD_GObjObject_80390A70(gobj, HSD_GObj_JObjKind, jobj);
 +        GObj_SetupGXLink(gobj, HSD_GObj_JObjCallback, 1, 0x80);
 +        tile_icon[t] = gobj;
-+        tile_text[t]->hidden = 1;
 +    }
 +    if (page_text != NULL) {
 +        if (roster_page == 0) {
@@ -482,7 +476,6 @@ index 0000000..c119195
 +void mu_roster_css_create(int ctx, float z, int vs)
 +{
 +    int t;
-+    memset(tile_text, 0, sizeof tile_text);
 +    memset(tile_icon, 0, sizeof tile_icon);   /* the screen before freed its objects with it */
 +    page_text = NULL;
 +    tile_z = z;
@@ -491,31 +484,6 @@ index 0000000..c119195
 +    mu_roster_set_enabled(vs && !mu_online_active());
 +    if (!roster_enabled || mu_roster_count() <= 0) return;
 +    if (roster_page >= roster_pages()) roster_page = 0;
-+    for (t = 0; t < slot_n; t++) {
-+        float x, y, box;
-+        HSD_Text* text = HSD_SisLib_803A6754(0, ctx);
-+        if (text == NULL) return;
-+        slot_centre(t, &x, &y);
-+        box = 2.0f * TILE_HALF;
-+        /* Text space is the select screen's with y flipped; the background spans pos .. pos + box * font. */
-+        text->pos_x = x - TILE_HALF;
-+        text->pos_y = -(y + TILE_HALF);
-+        text->pos_z = z;
-+        text->font_size.x = TILE_FONT_X;
-+        text->font_size.y = TILE_FONT_Y;
-+        text->box_size_x = box / TILE_FONT_X;
-+        text->box_size_y = box / TILE_FONT_Y;
-+        text->bg_color.r = 20; text->bg_color.g = 45; text->bg_color.b = 95; text->bg_color.a = 255;
-+        text->text_color.r = 255; text->text_color.g = 255; text->text_color.b = 255; text->text_color.a = 255;
-+        text->x4C = 0;   /* no depth test: nothing in the screen's model hides a tile */
-+        text->default_kerning = 1;
-+        text->default_fitting = 1;
-+        text->default_alignment = 1;   /* centred on the x below */
-+        HSD_SisLib_803A6B98(text, text->box_size_x * 0.5f, text->box_size_y * 0.30f, " ");
-+        HSD_SisLib_803A6B98(text, text->box_size_x * 0.5f, text->box_size_y * 0.55f, " ");
-+        text->hidden = 1;
-+        tile_text[t] = text;
-+    }
 +    /* the page label, in the grid's free slot left of the bottom row */
 +    {
 +        HSD_Text* text = HSD_SisLib_803A6754(0, ctx);
