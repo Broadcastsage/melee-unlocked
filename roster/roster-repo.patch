@@ -1,0 +1,479 @@
+diff --git a/port/app/source_host.cpp b/port/app/source_host.cpp
+index 338a881..c0f5a38 100644
+--- a/port/app/source_host.cpp
++++ b/port/app/source_host.cpp
+@@ -5557,10 +5557,47 @@ int32_t h_player_tag(int32_t slot, char* out, int32_t cap) {
+   return kind;
+ }
+ 
++// Crossover roster (sourceport/game/shim/mu_roster.c): "roster:<file>" is a file of Mods/Roster beside the
++// game, read whole: roster.txt (the list) and each character's model, <id>.dat, drawn over its base fighter.
++static std::shared_ptr<const std::vector<uint8_t>> roster_file(const char* rel) {
++  if (!rel || !*rel || std::strstr(rel, "..") || std::strchr(rel, '/') || std::strchr(rel, '\\') || std::strchr(rel, ':'))
++    return nullptr;
++#ifdef _WIN32
++  wchar_t mod_buf[32768];
++  const DWORD mn = GetModuleFileNameW(nullptr, mod_buf, (DWORD)_countof(mod_buf));
++  if (!mn || mn >= _countof(mod_buf)) return nullptr;
++  const std::filesystem::path p =
++      std::filesystem::path(std::wstring(mod_buf, mn)).parent_path() / L"Mods" / L"Roster" / std::filesystem::u8path(rel);
++#else
++  const std::filesystem::path p = std::filesystem::path("Mods") / "Roster" / std::filesystem::u8path(rel);
++#endif
++  std::error_code ec;
++  const auto n = std::filesystem::file_size(p, ec);
++  if (ec || n == 0 || n > (64u << 20)) {
++    host::log("roster: %s not found in Mods/Roster", rel);
++    return nullptr;
++  }
++  std::FILE* f = nullptr;
++#ifdef _WIN32
++  f = _wfopen(p.c_str(), L"rb");
++#else
++  f = std::fopen(p.c_str(), "rb");
++#endif
++  if (!f) return nullptr;
++  auto data = std::make_shared<std::vector<uint8_t>>((size_t)n);
++  const size_t got = std::fread(data->data(), 1, (size_t)n, f);
++  std::fclose(f);
++  if (got != (size_t)n) return nullptr;
++  if (data->size() < 0x20) data->resize(0x20, 0);   // a short list: the area takes 32 bytes at least
++  return data;
++}
++
+ uint32_t h_costume_visual(const char* dat_name, uint32_t* size) {
+   if (size) *size = 0;
+   if (!dat_name || !size) return 0;
+-  auto bytes = host::cosmetics::costume_visual(std::string(dat_name, strnlen(dat_name, 64)));
++  std::shared_ptr<const std::vector<uint8_t>> bytes;
++  if (std::strncmp(dat_name, "roster:", 7) == 0) bytes = roster_file(dat_name + 7);
++  else bytes = host::cosmetics::costume_visual(std::string(dat_name, strnlen(dat_name, 64)));
+   // A mod disc's own costume, while the online view plays the disc's standard one (g_pack_costume_visual).
+   if (!bytes && mods::status().retail_view) {
+     std::string key(dat_name, strnlen(dat_name, 64));
+diff --git a/sourceport/game/shim/mu_roster.c b/sourceport/game/shim/mu_roster.c
+new file mode 100644
+index 0000000..664098d
+--- /dev/null
++++ b/sourceport/game/shim/mu_roster.c
+@@ -0,0 +1,337 @@
++/* Crossover roster: extra characters picked from pages of tiles beside the character select grid.
++ *
++ * Each roster character plays as a retail fighter (its "base": that fighter's moveset, hitboxes,
++ * hurtboxes and physics, so a match stays a normal Melee match) and is drawn with its own model:
++ * Mods/Roster/<id>.dat, a costume file made for the base fighter's skeleton (tools/roster), drawn
++ * through the skin path (shim/mu_skin_visual.c) offline exactly as a skin is drawn online.
++ *
++ * The list is Mods/Roster/roster.txt, one character per line:  id|Name|Base
++ * where Base is the base fighter's two-letter file code (Ca, Fx, Ms, Sk, ...). Lines starting with #
++ * are comments. The host reads both files (source_host.cpp, h_costume_visual "roster:<file>").
++ *
++ * Offline VS only: online play, 1P modes and replays never see a roster pick. */
++#include <string.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <mu_native.h>
++#include <melee/ft/fighter.h>
++#include <melee/ft/types.h>
++#include <sysdolphin/baselib/sislib.h>
++
++int snprintf(char* dst, __SIZE_TYPE__ size, const char* format, ...);
++unsigned int mu_costume_visual(const char* dat_name, unsigned int* size);
++int mu_online_active(void);
++
++#define MU_ROSTER_MAX 512
++#define MU_ROSTER_SLOTS 6
++#define MU_ROSTER_PER_SIDE 5
++#define MU_ROSTER_PER_PAGE (2 * MU_ROSTER_PER_SIDE)
++
++typedef struct MuRosterEntry {
++    char id[48];
++    char name[40];
++    char line1[24];
++    char line2[24];
++    signed char ckind;   /* the base fighter's character kind (the select screen's) */
++    signed char ftkind;  /* and its fighter kind */
++} MuRosterEntry;
++
++static MuRosterEntry roster[MU_ROSTER_MAX];
++static int roster_n = -1;
++static int roster_pick[MU_ROSTER_SLOTS] = { -1, -1, -1, -1, -1, -1 };
++static int roster_enabled;   /* the select screen in use is the VS one */
++static int roster_page;
++
++/* Two-letter fighter file code -> character kind (CSS order) and fighter kind. */
++static const struct {
++    char code[3];
++    signed char ckind, ftkind;
++} roster_bases[] = {
++    { "Ca", CKind_Captain, Ft_Kind_Captain }, { "Dk", CKind_Donkey, Ft_Kind_Donkey },
++    { "Fx", CKind_Fox, Ft_Kind_Fox },         { "Gw", CKind_GameWatch, Ft_Kind_GameWatch },
++    { "Kb", CKind_Kirby, Ft_Kind_Kirby },     { "Kp", CKind_Koopa, Ft_Kind_Koopa },
++    { "Lk", CKind_Link, Ft_Kind_Link },       { "Lg", CKind_Luigi, Ft_Kind_Luigi },
++    { "Mr", CKind_Mario, Ft_Kind_Mario },     { "Ms", CKind_Mars, Ft_Kind_Mars },
++    { "Mt", CKind_Mewtwo, Ft_Kind_Mewtwo },   { "Ns", CKind_Ness, Ft_Kind_Ness },
++    { "Pe", CKind_Peach, Ft_Kind_Peach },     { "Pk", CKind_Pikachu, Ft_Kind_Pikachu },
++    { "Pr", CKind_Purin, Ft_Kind_Purin },     { "Ss", CKind_Samus, Ft_Kind_Samus },
++    { "Ys", CKind_Yoshi, Ft_Kind_Yoshi },     { "Zd", CKind_Zelda, Ft_Kind_Zelda },
++    { "Sk", CKind_Seak, Ft_Kind_Seak },       { "Fc", CKind_Falco, Ft_Kind_Falco },
++    { "Cl", CKind_CLink, Ft_Kind_CLink },     { "Dr", CKind_DrMario, Ft_Kind_DrMario },
++    { "Fe", CKind_Emblem, Ft_Kind_Emblem },   { "Pc", CKind_Pichu, Ft_Kind_Pichu },
++    { "Gn", CKind_Ganon, Ft_Kind_Ganon },
++};
++
++static void roster_copy(char* dst, int cap, const char* s, int n)
++{
++    if (n > cap - 1) n = cap - 1;
++    while (n > 0 && (*s == ' ' || *s == '\t')) { s++; n--; }
++    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r')) n--;
++    memcpy(dst, s, (size_t) n);
++    dst[n] = '\0';
++}
++
++/* A tile shows the name on two lines, split at the space nearest the middle. */
++static void roster_split(MuRosterEntry* e)
++{
++    int n = (int) strlen(e->name), best = -1, i;
++    for (i = 0; i < n; i++) {
++        if (e->name[i] == ' ' && (best < 0 || abs(n / 2 - i) < abs(n / 2 - best))) best = i;
++    }
++    if (best < 0) {
++        roster_copy(e->line1, sizeof e->line1, e->name, n);
++        strcpy(e->line2, " ");
++    } else {
++        roster_copy(e->line1, sizeof e->line1, e->name, best);
++        roster_copy(e->line2, sizeof e->line2, e->name + best + 1, n - best - 1);
++    }
++}
++
++static void roster_load(void)
++{
++    unsigned int size = 0, at;
++    const char *p, *end;
++    if (roster_n >= 0) return;
++    roster_n = 0;
++    at = mu_costume_visual("roster:roster.txt", &size);
++    if (at == 0 || size == 0) {
++        OSReport("roster: no Mods/Roster/roster.txt\n");
++        return;
++    }
++    p = (const char*) (mu_uptr) at;
++    end = p + size;
++    while (p < end && roster_n < MU_ROSTER_MAX) {
++        const char* eol = p;
++        const char *bar1, *bar2;
++        MuRosterEntry* e = &roster[roster_n];
++        unsigned b;
++        while (eol < end && *eol != '\n') eol++;
++        bar1 = memchr(p, '|', (size_t) (eol - p));
++        bar2 = bar1 != NULL ? memchr(bar1 + 1, '|', (size_t) (eol - bar1 - 1)) : NULL;
++        if (*p != '#' && bar2 != NULL) {
++            char base[8];
++            memset(e, 0, sizeof *e);
++            roster_copy(e->id, sizeof e->id, p, (int) (bar1 - p));
++            roster_copy(e->name, sizeof e->name, bar1 + 1, (int) (bar2 - bar1 - 1));
++            roster_copy(base, sizeof base, bar2 + 1, (int) (eol - bar2 - 1));
++            e->ckind = -1;
++            for (b = 0; b < sizeof roster_bases / sizeof roster_bases[0]; b++) {
++                if (base[0] == roster_bases[b].code[0] && base[1] == roster_bases[b].code[1]) {
++                    e->ckind = roster_bases[b].ckind;
++                    e->ftkind = roster_bases[b].ftkind;
++                }
++            }
++            if (e->id[0] != '\0' && e->name[0] != '\0' && e->ckind >= 0 && strchr(e->id, '.') == NULL &&
++                strchr(e->id, '/') == NULL && strchr(e->id, '\\') == NULL)
++            {
++                roster_split(e);
++                roster_n++;
++            } else {
++                OSReport("roster: line skipped (id|Name|Base, Base a fighter code like Ca)\n");
++            }
++        }
++        p = eol + 1;
++    }
++    OSReport("roster: %d characters\n", roster_n);
++}
++
++int mu_roster_count(void)
++{
++    roster_load();
++    return roster_n;
++}
++
++static int roster_pages(void)
++{
++    return roster_n <= 0 ? 0 : (roster_n + MU_ROSTER_PER_PAGE - 1) / MU_ROSTER_PER_PAGE;
++}
++
++/* ---- picks ---- */
++
++void mu_roster_set_enabled(int on)
++{
++    roster_enabled = on;
++}
++
++int mu_roster_pick(int player)
++{
++    if (!roster_enabled || player < 0 || player >= MU_ROSTER_SLOTS || mu_online_active()) return -1;
++    return roster_pick[player];
++}
++
++void mu_roster_clear(int player)
++{
++    if (player >= 0 && player < MU_ROSTER_SLOTS) roster_pick[player] = -1;
++}
++
++int mu_roster_base_ckind(int index)
++{
++    return index >= 0 && index < roster_n ? roster[index].ckind : -1;
++}
++
++/* The roster pick shown for a player whose select screen character is ckind, -1 for none. */
++int mu_roster_pick_for(int player, int ckind)
++{
++    const int r = mu_roster_pick(player);
++    return r >= 0 && roster[r].ckind == ckind ? r : -1;
++}
++
++const char* mu_roster_name(int index)
++{
++    return index >= 0 && index < roster_n ? roster[index].name : "";
++}
++
++/* The model file a fighter is drawn with, "roster:<id>.dat", or NULL: only the player's picked
++ * roster character, only on its base fighter (Zelda after Sheik transforms, for one, is not). */
++const char* mu_roster_skin_file(int player, int ftkind)
++{
++    static char file[64];
++    const int r = mu_roster_pick(player);
++    if (r < 0 || roster[r].ftkind != ftkind) return NULL;
++    snprintf(file, sizeof file, "roster:%s.dat", roster[r].id);
++    return file;
++}
++
++/* ---- the select screen's tiles ----
++ * Five tiles in each strip beside the grid (x -34.8 .. -31.4 and 30.6 .. 34.7, from y 20 down to
++ * -0.6, the icon rows' span), and under each strip a page tile: left goes back, right goes on. */
++#define TILE_L_L (-34.8f)
++#define TILE_L_R (-31.4f)
++#define TILE_R_L 30.6f
++#define TILE_R_R 34.7f
++#define TILE_TOP 20.0f
++#define TILE_H 3.92f
++#define TILE_GAP 0.25f
++#define PAGE_U (-1.0f)
++#define PAGE_D (-3.8f)
++#define TILE_FONT_X 0.022f
++#define TILE_FONT_Y 0.024f
++
++static HSD_Text* tile_text[MU_ROSTER_PER_PAGE + 2];
++
++static void tile_rect(int t, float* l, float* r, float* u, float* d)
++{
++    if (t >= MU_ROSTER_PER_PAGE) {   /* page tiles */
++        *l = t == MU_ROSTER_PER_PAGE ? TILE_L_L : TILE_R_L;
++        *r = t == MU_ROSTER_PER_PAGE ? TILE_L_R : TILE_R_R;
++        *u = PAGE_U;
++        *d = PAGE_D;
++        return;
++    }
++    *l = t < MU_ROSTER_PER_SIDE ? TILE_L_L : TILE_R_L;
++    *r = t < MU_ROSTER_PER_SIDE ? TILE_L_R : TILE_R_R;
++    *u = TILE_TOP - (float) (t % MU_ROSTER_PER_SIDE) * (TILE_H + TILE_GAP);
++    *d = *u - TILE_H;
++}
++
++static void tiles_label(void)
++{
++    int t;
++    char buf[24];
++    for (t = 0; t < MU_ROSTER_PER_PAGE; t++) {
++        const int r = roster_page * MU_ROSTER_PER_PAGE + t;
++        if (tile_text[t] == NULL) continue;
++        HSD_SisLib_803A70A0(tile_text[t], 0, (char*) (r < roster_n ? roster[r].line1 : " "));
++        HSD_SisLib_803A70A0(tile_text[t], 1, (char*) (r < roster_n ? roster[r].line2 : " "));
++        tile_text[t]->hidden = r >= roster_n;
++    }
++    snprintf(buf, sizeof buf, "%d/%d", roster_page + 1, roster_pages());
++    if (tile_text[MU_ROSTER_PER_PAGE] != NULL) HSD_SisLib_803A70A0(tile_text[MU_ROSTER_PER_PAGE], 1, buf);
++    if (tile_text[MU_ROSTER_PER_PAGE + 1] != NULL) HSD_SisLib_803A70A0(tile_text[MU_ROSTER_PER_PAGE + 1], 1, buf);
++}
++
++/* After the name tags are made (mnCharSel_802640A0), in the same text context, at the icon grid's
++ * depth (a little in front) so the select screen's fog does not swallow them. */
++void mu_roster_css_create(int ctx, float z, int vs)
++{
++    int t;
++    memset(tile_text, 0, sizeof tile_text);
++    mu_roster_set_enabled(vs && !mu_online_active());
++    if (!roster_enabled || mu_roster_count() <= 0) return;
++    if (roster_page >= roster_pages()) roster_page = 0;
++    for (t = 0; t < MU_ROSTER_PER_PAGE + 2; t++) {
++        float l, r, u, d, box_w, box_h;
++        HSD_Text* text;
++        if (t >= MU_ROSTER_PER_PAGE && roster_pages() < 2) break;
++        text = HSD_SisLib_803A6754(0, ctx);
++        if (text == NULL) return;
++        tile_rect(t, &l, &r, &u, &d);
++        box_w = (r - l) / TILE_FONT_X;
++        box_h = (u - d) / TILE_FONT_Y;
++        /* Text space is the select screen's with y flipped; the background spans pos .. pos + box * font. */
++        text->pos_x = l;
++        text->pos_y = -u;
++        text->pos_z = z;
++        text->font_size.x = TILE_FONT_X;
++        text->font_size.y = TILE_FONT_Y;
++        text->box_size_x = box_w;
++        text->box_size_y = box_h;
++        if (t >= MU_ROSTER_PER_PAGE) {
++            text->bg_color.r = 90; text->bg_color.g = 40; text->bg_color.b = 20;
++        } else {
++            text->bg_color.r = 20; text->bg_color.g = 45; text->bg_color.b = 95;
++        }
++        text->bg_color.a = 255;
++        text->text_color.r = 255; text->text_color.g = 255; text->text_color.b = 255; text->text_color.a = 255;
++        text->x4C = 0;   /* no depth test: nothing in the screen's model hides a tile */
++        text->default_kerning = 1;
++        text->default_fitting = 1;
++        text->default_alignment = 1;   /* centred on the x below */
++        if (t == MU_ROSTER_PER_PAGE) {
++            HSD_SisLib_803A6B98(text, box_w * 0.5f, box_h * 0.12f, "< PAGE");
++        } else if (t == MU_ROSTER_PER_PAGE + 1) {
++            HSD_SisLib_803A6B98(text, box_w * 0.5f, box_h * 0.12f, "PAGE >");
++        } else {
++            HSD_SisLib_803A6B98(text, box_w * 0.5f, box_h * 0.08f, " ");
++        }
++        HSD_SisLib_803A6B98(text, box_w * 0.5f, box_h * 0.52f, " ");
++        tile_text[t] = text;
++    }
++    tiles_label();
++}
++
++/* The tile under a point of the select screen: 0.. a character tile of this page, -2 the page
++ * back, -3 the page on, -1 none. */
++int mu_roster_css_tile_at(float x, float y)
++{
++    int t;
++    if (!roster_enabled || roster_n <= 0) return -1;
++    for (t = 0; t < MU_ROSTER_PER_PAGE + 2; t++) {
++        float l, r, u, d;
++        if (tile_text[t] == NULL) continue;
++        tile_rect(t, &l, &r, &u, &d);
++        if (x > l && x < r && y < u && y > d) {
++            if (t == MU_ROSTER_PER_PAGE) return -2;
++            if (t == MU_ROSTER_PER_PAGE + 1) return -3;
++            return roster_page * MU_ROSTER_PER_PAGE + t < roster_n ? roster_page * MU_ROSTER_PER_PAGE + t : -1;
++        }
++    }
++    return -1;
++}
++
++void mu_roster_css_turn_page(int dir)
++{
++    const int n = roster_pages();
++    if (n < 2) return;
++    roster_page = (roster_page + dir + n) % n;
++    tiles_label();
++}
++
++void mu_roster_css_pick(int player, int index)
++{
++    if (player < 0 || player >= MU_ROSTER_SLOTS || index < 0 || index >= roster_n) return;
++    roster_pick[player] = index;
++    OSReport("roster: player %d picks %s (%s)\n", player + 1, roster[index].name, roster[index].id);
++}
++
++/* Where a player's token sits on its roster tile, when that tile is on the page shown. */
++int mu_roster_css_token_pos(int player, float* x, float* y)
++{
++    const int r = player >= 0 && player < MU_ROSTER_SLOTS ? roster_pick[player] : -1;
++    float l, rr, u, d;
++    if (!roster_enabled || r < 0 || r / MU_ROSTER_PER_PAGE != roster_page) return 0;
++    tile_rect(r % MU_ROSTER_PER_PAGE, &l, &rr, &u, &d);
++    *x = 1.0f + l;
++    *y = -1.5f + u;
++    return 1;
++}
+diff --git a/sourceport/game/shim/mu_skin_visual.c b/sourceport/game/shim/mu_skin_visual.c
+index 7db782d..510ffee 100644
+--- a/sourceport/game/shim/mu_skin_visual.c
++++ b/sourceport/game/shim/mu_skin_visual.c
+@@ -87,6 +87,13 @@ typedef struct MuSkinFighter {
+ static MuSkinCostume skin_costumes[MU_SKIN_KINDS][MU_SKIN_COSTUMES];
+ static MuSkinFighter skin_fighters[MU_SKIN_FIGHTERS];
+ 
++/* Crossover roster (shim/mu_roster.c): a player's picked character, drawn over its base fighter
++ * offline the way a skin is drawn online. Loaded once per scene and player, when the fighter is made. */
++#define MU_ROSTER_SKIN_SLOTS 6
++const char* mu_roster_skin_file(int player, int ftkind);
++static MuSkinCostume roster_costumes[MU_ROSTER_SKIN_SLOTS];
++static char roster_loaded[MU_ROSTER_SKIN_SLOTS][64];
++
+ /* shim/mu_entry.c: the host's MuHostApi.costume_visual and costume_visual_reset (version 36). */
+ unsigned int mu_costume_visual(const char* dat_name, unsigned int* size);
+ void mu_costume_visual_reset(void);
+@@ -176,6 +183,8 @@ static void skin_costume_load(int kind, int costume, const char* dat_name, const
+  * are now other objects. */
+ void mu_skin_costume_clear_all(void)
+ {
++    memset(roster_costumes, 0, sizeof(roster_costumes));
++    memset(roster_loaded, 0, sizeof(roster_loaded));
+     memset(skin_costumes, 0, sizeof(skin_costumes));
+     memset(skin_fighters, 0, sizeof(skin_fighters));
+     mu_costume_visual_reset();
+@@ -263,10 +272,54 @@ void mu_skin_fighter_create(HSD_GObj* gobj)
+     *HSD_RandSeedPtr = seed;
+ }
+ 
++extern Fighter_CostumeStrings* ftData_803C2360[];
++
++/* The roster character's model for this fighter, NULL when its player picked none (or not this
++ * fighter). The file comes from the host into the skins' area, parsed there as a costume of the
++ * base fighter, its joint found by the costume's own name (or a colour sibling's, skin_symbol). */
++static MuSkinCostume* roster_costume(Fighter* fp)
++{
++    const int slot = fp->player_idx;
++    const char* file;
++    MuSkinCostume* c;
++    unsigned int size = 0, at;
++    if (slot >= MU_ROSTER_SKIN_SLOTS || fp->kind < 0 || fp->kind >= MU_SKIN_KINDS) {
++        return NULL;
++    }
++    file = mu_roster_skin_file(slot, fp->kind);
++    if (file == NULL) {
++        return NULL;
++    }
++    c = &roster_costumes[slot];
++    if (strcmp(roster_loaded[slot], file) == 0) {
++        return c->joint != NULL ? c : NULL;
++    }
++    memset(c, 0, sizeof(*c));
++    strncpy(roster_loaded[slot], file, sizeof(roster_loaded[slot]) - 1);
++    at = mu_costume_visual(file, &size);
++    if (at == 0 || size < 0x20 || HSD_ArchiveParse(&c->archive, (u8*) (mu_uptr) at, size) != 0) {
++        OSReport("roster: %s could not be loaded; the fighter's own costume shows\n", file);
++        memset(c, 0, sizeof(*c));
++        return NULL;
++    }
++    c->joint = skin_symbol(&c->archive, ftData_803C2360[fp->kind][fp->costume_id].joint_name, "_Share_joint");
++    c->matanim = NULL;
++    if (c->joint == NULL) {
++        OSReport("roster: %s has no model for this fighter\n", file);
++        memset(c, 0, sizeof(*c));
++        return NULL;
++    }
++    OSReport("roster: player %d drawn as %s\n", slot + 1, file);
++    return c;
++}
++
+ static void skin_fighter_create(HSD_GObj* gobj)
+ {
+     Fighter* fp = GET_FIGHTER(gobj);
+-    MuSkinCostume* c = skin_costume(fp->kind, fp->costume_id);
++    MuSkinCostume* c = roster_costume(fp);
++    if (c == NULL) {
++        c = skin_costume(fp->kind, fp->costume_id);
++    }
+     MuSkinFighter* s = NULL;
+     DObjList list;
+     u32 i;
