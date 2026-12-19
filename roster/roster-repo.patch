@@ -1,9 +1,9 @@
 diff --git a/sourceport/game/shim/mu_roster.c b/sourceport/game/shim/mu_roster.c
 new file mode 100644
-index 0000000..094240d
+index 0000000..16c59d4
 --- /dev/null
 +++ b/sourceport/game/shim/mu_roster.c
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,426 @@
 +/* Crossover roster: extra characters picked from pages of tiles beside the character select grid.
 + *
 + * Each roster character plays as a retail fighter (its "base": that fighter's moveset, hitboxes,
@@ -11,8 +11,10 @@ index 0000000..094240d
 + * Mods/Roster/<id>.dat, a costume file made for the base fighter's skeleton (tools/roster), drawn
 + * through the skin path (shim/mu_skin_visual.c) offline exactly as a skin is drawn online.
 + *
-+ * The list is Mods/Roster/roster.txt, one character per line:  id|Name|Base
-+ * where Base is the base fighter's two-letter file code (Ca, Fx, Ms, Sk, ...). Lines starting with #
++ * The list is Mods/Roster/roster.txt, one character per line:  id|Name|Base[|Scale]
++ * where Base is the base fighter's two-letter file code (Ca, Fx, Ms, Sk, ...) and Scale, optional, the
++ * fighter's size in the match (1.0 the base fighter's own; hurtboxes and hitboxes grow with it, as
++ * with the game's own giant players). Lines starting with #
 + * are comments. The files are read here, beside the running game (no host support needed): each model
 + * goes into a store inside the game library's own image, which is in the memory GX draws from.
 + *
@@ -104,6 +106,7 @@ index 0000000..094240d
 +    char line2[24];
 +    signed char ckind;   /* the base fighter's character kind (the select screen's) */
 +    signed char ftkind;  /* and its fighter kind */
++    float scale;         /* size in the match, 1.0 the base fighter's */
 +} MuRosterEntry;
 +
 +static MuRosterEntry roster[MU_ROSTER_MAX];
@@ -179,11 +182,22 @@ index 0000000..094240d
 +        bar1 = memchr(p, '|', (size_t) (eol - p));
 +        bar2 = bar1 != NULL ? memchr(bar1 + 1, '|', (size_t) (eol - bar1 - 1)) : NULL;
 +        if (*p != '#' && bar2 != NULL) {
-+            char base[8];
++            char base[24];
++            const char* bar3;
 +            memset(e, 0, sizeof *e);
 +            roster_copy(e->id, sizeof e->id, p, (int) (bar1 - p));
 +            roster_copy(e->name, sizeof e->name, bar1 + 1, (int) (bar2 - bar1 - 1));
 +            roster_copy(base, sizeof base, bar2 + 1, (int) (eol - bar2 - 1));
++            e->scale = 1.0f;
++            bar3 = memchr(base, '|', strlen(base));
++            if (bar3 != NULL) {   /* "Fx|1.4": a decimal scale, kept between 0.5 and 2.5 */
++                const char* q = bar3 + 1;
++                float v = 0.0f, f = 0.0f;
++                while (*q == ' ') q++;
++                for (; *q >= '0' && *q <= '9'; q++) v = v * 10.0f + (float) (*q - '0');
++                if (*q == '.') for (f = 0.1f, q++; *q >= '0' && *q <= '9'; q++, f *= 0.1f) v += f * (float) (*q - '0');
++                if (v >= 0.5f && v <= 2.5f) e->scale = v;
++            }
 +            e->ckind = -1;
 +            for (b = 0; b < sizeof roster_bases / sizeof roster_bases[0]; b++) {
 +                if (base[0] == roster_bases[b].code[0] && base[1] == roster_bases[b].code[1]) {
@@ -239,11 +253,22 @@ index 0000000..094240d
 +    return index >= 0 && index < roster_n ? roster[index].ckind : -1;
 +}
 +
-+/* The roster pick shown for a player whose select screen character is ckind, -1 for none. */
++/* The roster pick shown for a player whose select screen character is ckind, -1 for none. Sheik has
++ * no icon of her own: a roster character on Sheik is shown on Zelda's. */
 +int mu_roster_pick_for(int player, int ckind)
 +{
 +    const int r = mu_roster_pick(player);
-+    return r >= 0 && roster[r].ckind == ckind ? r : -1;
++    if (r < 0) return -1;
++    if (roster[r].ckind == ckind || (roster[r].ckind == CKind_Seak && ckind == CKind_Zelda)) return r;
++    return -1;
++}
++
++/* The size a player's fighter plays at (Fighter_UnkInitLoad_80068914 multiplies the player's model
++ * scale by it): the roster pick's, on its base fighter; 1.0 otherwise. */
++float mu_roster_scale(int player, int ftkind)
++{
++    const int r = mu_roster_pick(player);
++    return r >= 0 && roster[r].ftkind == ftkind ? roster[r].scale : 1.0f;
 +}
 +
 +const char* mu_roster_name(int index)

@@ -1,5 +1,23 @@
+diff --git a/src/melee/ft/fighter.c b/src/melee/ft/fighter.c
+index ceaeb3e..3a8357d 100644
+--- a/src/melee/ft/fighter.c
++++ b/src/melee/ft/fighter.c
+@@ -796,6 +796,13 @@ void Fighter_UnkInitLoad_80068914(Fighter_GObj* gobj,
+     fp->is_sub_fighter = argdata->b0;
+ 
+     fp->x34_scale.x = Player_GetModelScale(fp->player_idx);
++#ifdef MU_NATIVE
++    {
++        /* Crossover roster (shim/mu_roster.c): the picked character's own size. */
++        float mu_roster_scale(int player, int ftkind);
++        fp->x34_scale.x *= mu_roster_scale(fp->player_idx, fp->kind);
++    }
++#endif
+     fp->x61C = argdata->x5;
+     fp->pad_port = Player_GetPadPort(fp->player_idx);
+     fp->sub_color = Player_GetSubColor(fp->player_idx);
 diff --git a/src/melee/mn/mncharsel.c b/src/melee/mn/mncharsel.c
-index c084001..54ae915 100644
+index c084001..86b9450 100644
 --- a/src/melee/mn/mncharsel.c
 +++ b/src/melee/mn/mncharsel.c
 @@ -542,6 +542,21 @@ static void mu_te_css_frame(void)
@@ -68,7 +86,7 @@ index c084001..54ae915 100644
  
      mnCharSel_803F0DFC.doors[door].sel_icon = (u8) icon_idx;
      if (mnCharSel_803F0DFC.doors[door].sel_icon !=
-@@ -2865,6 +2897,40 @@ static void mnCharSel_SquadReset(int canvas);
+@@ -2865,6 +2897,43 @@ static void mnCharSel_SquadReset(int canvas);
  static bool mnCharSel_SquadTakesXY(int port);
  static bool mnCharSel_SquadTakesLR(int port);
  #endif
@@ -85,7 +103,10 @@ index c084001..54ae915 100644
 +        return false;
 +    }
 +    for (i = 0; i < CSS_NONE; i++) {
-+        if (icons[i].char_kind == base && icons[i].state >= 1) {
++        /* Sheik is picked on Zelda's icon */
++        if ((icons[i].char_kind == base || (base == CKind_Seak && icons[i].char_kind == CKind_Zelda)) &&
++            icons[i].state >= 1)
++        {
 +            break;
 +        }
 +    }
@@ -109,7 +130,7 @@ index c084001..54ae915 100644
  void mnCharSel_CostumeChange(int door, u32 input)
  {
      u8 prev_costume = mnCharSel_803F0DFC.doors[door].costume;
-@@ -3321,6 +3387,12 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
+@@ -3321,6 +3390,12 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
                      }
                  } else
  #endif
@@ -122,7 +143,7 @@ index c084001..54ae915 100644
                  if (26.0f < cursor->xC) {
                      cursor->xC = 26.0f;
                  }
-@@ -3459,6 +3531,17 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
+@@ -3459,6 +3534,17 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
                                  struct CSSCharModel* m2 =
                                      mnCharSel_804A0BD0[door];
                                  s32 i;
@@ -140,7 +161,7 @@ index c084001..54ae915 100644
                                  for (i = 0; i < CSS_NONE; i++) {
                                      if (m2->x8 > icons[i].bound_l &&
                                          m2->x8 < icons[i].bound_r &&
-@@ -3501,6 +3584,10 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
+@@ -3501,6 +3587,10 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
                                                                 .doors[door]
                                                                 .sel_icon]
                                                      .char_kind;
@@ -151,7 +172,7 @@ index c084001..54ae915 100644
                                              if (mnCharSel_804D6CF5 == 1) {
                                                  lb_80011E24(
                                                      CSS_ICON_ROOT(mnCharSel_804D6CC0), &sp98,
-@@ -6967,6 +7054,17 @@ icons_done:
+@@ -6967,6 +7057,17 @@ icons_done:
  #endif
                  model->x8 = model->x10 = 3.4f + icons[found].bound_l;
                  model->xC = model->x14 = -3.0f + icons[found].bound_u;
@@ -169,7 +190,7 @@ index c084001..54ae915 100644
              }
          }
      }
-@@ -7077,6 +7175,19 @@ icons_done:
+@@ -7077,6 +7178,19 @@ icons_done:
              GXColor gold = { 0xFF, 0xD7, 0x00, 0x00 };
              HSD_SisLib_803A74F0(td->text, 0, &gold);
          }
