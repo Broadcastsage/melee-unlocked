@@ -16,6 +16,87 @@ index ceaeb3e..3a8357d 100644
      fp->x61C = argdata->x5;
      fp->pad_port = Player_GetPadPort(fp->player_idx);
      fp->sub_color = Player_GetSubColor(fp->player_idx);
+diff --git a/src/melee/ft/ftdemo.c b/src/melee/ft/ftdemo.c
+index d7ee0bd..e85b423 100644
+--- a/src/melee/ft/ftdemo.c
++++ b/src/melee/ft/ftdemo.c
+@@ -109,6 +109,13 @@ Fighter_GObj* ftDemo_CreateFighter(plAllocInfo2* alloc_info)
+         ftParts_80074E58(fp);
+         ftParts_SetupParts(gobj);
+         ftAnim_80070308(gobj);
++#ifdef MU_NATIVE
++        {
++            /* shim/mu_skin_visual.c: a skin or a roster character's model, as on fighters in a match */
++            void mu_skin_fighter_create(HSD_GObj* gobj);
++            mu_skin_fighter_create(gobj);
++        }
++#endif
+         ftCo_800C884C(gobj);
+         Fighter_80068E64(gobj);
+         ftParts_800749CC(gobj);
+diff --git a/src/melee/gm/gmresult.c b/src/melee/gm/gmresult.c
+index c2d7209..d3130c6 100644
+--- a/src/melee/gm/gmresult.c
++++ b/src/melee/gm/gmresult.c
+@@ -646,8 +646,58 @@ void fn_80174FD0(HSD_JObj* jobj, s32 arg1)
+     HSD_TObjAnim(tobj);
+ }
+ 
++#ifdef MU_NATIVE
++/* Crossover roster (shim/mu_roster.c): a roster character's pictures over its base fighter's on the
++ * results panel, set again each draw (the panel's texture animations set them): the 64 x 80 card
++ * picture and the 24 x 24 head beside the player's number. */
++HSD_ImageDesc* mu_roster_result_image(int player, int which);
++static void mu_roster_result_tobjs(HSD_JObj* jobj, HSD_ImageDesc* card, HSD_ImageDesc* head, int depth)
++{
++    for (; jobj != NULL; jobj = jobj->next) {
++        HSD_DObj* dobj;
++        if (!(jobj->flags & JOBJ_INSTANCE)) {
++            for (dobj = jobj->u.dobj; dobj != NULL; dobj = dobj->next) {
++                HSD_TObj* tobj;
++                for (tobj = dobj->mobj != NULL ? dobj->mobj->tobj : NULL; tobj != NULL; tobj = tobj->next) {
++                    HSD_ImageDesc* image = tobj->imagedesc;
++                    if (image == NULL) {
++                        continue;
++                    }
++                    if (card != NULL && (image == card || (image->width == 64 && image->height == 80))) {
++                        tobj->imagedesc = card;
++                    } else if (head != NULL && (image == head || (image->width == 24 && image->height == 24))) {
++                        tobj->imagedesc = head;
++                    }
++                }
++            }
++        }
++        if (depth < 3) {
++            mu_roster_result_tobjs(jobj->child, card, head, depth + 1);
++        }
++        if (depth == 0) {
++            break;
++        }
++    }
++}
++#endif
++
+ void fn_80175038(HSD_GObj* gobj, intptr_t flag)
+ {
++#ifdef MU_NATIVE
++    {
++        int slot, k;
++        for (slot = 0; slot < 4; slot++) {
++            HSD_ImageDesc* card = mu_roster_result_image(slot, 0);
++            HSD_ImageDesc* head = mu_roster_result_image(slot, 1);
++            if (card == NULL && head == NULL) {
++                continue;
++            }
++            for (k = 0; k < 15; k++) {
++                mu_roster_result_tobjs(lbl_8046DBE8.player_data[slot].jobjs[k], card, head, 0);
++            }
++        }
++    }
++#endif
+     HSD_JObjDispAll(GET_JOBJ(gobj), NULL, HSD_GObj_80390EB8(flag), 0U);
+ }
+ 
 diff --git a/src/melee/if/ifstock.c b/src/melee/if/ifstock.c
 index 4f8c617..2d1d9e4 100644
 --- a/src/melee/if/ifstock.c

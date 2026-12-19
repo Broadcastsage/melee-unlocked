@@ -1,9 +1,9 @@
 diff --git a/sourceport/game/shim/mu_roster.c b/sourceport/game/shim/mu_roster.c
 new file mode 100644
-index 0000000..49884be
+index 0000000..2d3096e
 --- /dev/null
 +++ b/sourceport/game/shim/mu_roster.c
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,543 @@
 +/* Crossover roster: extra characters picked from pages of tiles beside the character select grid.
 + *
 + * Each roster character plays as a retail fighter (its "base": that fighter's moveset, hitboxes,
@@ -339,6 +339,16 @@ index 0000000..49884be
 +{
 +    const int r = mu_roster_pick(player);
 +    return r >= 0 ? roster_ui_symbol(r, "roster_portrait") : NULL;
++}
++
++/* The results panel's pictures of a player (which: 0 the card picture, 1 the small head), NULL when
++ * the player's fighter is no roster character. */
++HSD_ImageDesc* mu_roster_result_image(int player, int which)
++{
++    const int r = mu_roster_pick(player);
++    if (r < 0 || player < 0 || player >= MU_ROSTER_SLOTS) return NULL;
++    if ((int) Player_GetPlayerCharacter(player) != roster[r].ckind) return NULL;
++    return roster_ui_symbol(r, which == 0 ? "roster_result" : "roster_stock");
 +}
 +
 +/* The stock icon of a player's fighter in a match: their roster pick's, on its base; or NULL. */
