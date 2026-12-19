@@ -127,10 +127,10 @@ index 4f8c617..2d1d9e4 100644
  
  static inline struct IfStockUserData* ifStock_802F89F8_get_data(HSD_GObj* gobj)
 diff --git a/src/melee/mn/mncharsel.c b/src/melee/mn/mncharsel.c
-index c084001..380eaee 100644
+index c084001..62c5cfd 100644
 --- a/src/melee/mn/mncharsel.c
 +++ b/src/melee/mn/mncharsel.c
-@@ -542,6 +542,22 @@ static void mu_te_css_frame(void)
+@@ -542,6 +542,26 @@ static void mu_te_css_frame(void)
  int mu_skin_cycle(int port, int char_kind, int* costume, int next, unsigned allowed_colors,
                    char* name, int capacity);
  static HSD_Text* mu_skin_text[4];
@@ -138,9 +138,13 @@ index c084001..380eaee 100644
 +void mu_roster_css_create(int ctx, float z, int vs);
 +int mu_roster_css_tile_at(float x, float y);
 +void mu_roster_css_turn_page(int dir);
++int mu_roster_css_page(void);
++void mu_roster_css_slot(int slot, float l, float r, float u, float d);
++void mu_roster_css_hover(int player, int index);
 +void mu_roster_css_pick(int player, int index);
 +int mu_roster_css_token_pos(int player, float* x, float* y);
 +int mu_roster_pick_for(int player, int ckind);
++int mu_roster_count(void);
 +int mu_roster_base_ckind(int index);
 +const char* mu_roster_name(int index);
 +void mu_roster_clear(int player);
@@ -153,7 +157,7 @@ index c084001..380eaee 100644
  static int mu_skin_text_frames[4];
  /* Where a door's KO counter is, kept when the screen is built. The label itself is only made at the
   * first pick, so a screen where no skin is cycled allocates nothing it did not before. */
-@@ -1568,9 +1584,16 @@ void mnCharSel_8025DB34(u8 arg0)
+@@ -1568,9 +1588,16 @@ void mnCharSel_8025DB34(u8 arg0)
              HSD_SisLib_803A70A0(mnCharSel_803F0E8C[arg0].data->text, 0,
                                  (char*) mnCharSel_803F0A48.gnw_name);
          } else {
@@ -173,7 +177,7 @@ index c084001..380eaee 100644
          }
      }
  
-@@ -1958,6 +1981,15 @@ void mnCharSel_8025DB34(u8 arg0)
+@@ -1958,6 +1985,15 @@ void mnCharSel_8025DB34(u8 arg0)
              hud_idx += color * 0x1E;
              mnCharSel_8025D5AC((int) arg0, hud_idx, 0);
              }
@@ -189,7 +193,7 @@ index c084001..380eaee 100644
          }
      }
  }
-@@ -2513,6 +2545,9 @@ void mnCharSel_8025FB50(u8 door, s32 arg1)
+@@ -2513,6 +2549,9 @@ void mnCharSel_8025FB50(u8 door, s32 arg1)
  
      mnCharSel_804D6CB0->vs.start.players[getPlayerForDoor(door)].ckind =
          (&icons[0].char_kind)[icon_offset];
@@ -199,7 +203,7 @@ index c084001..380eaee 100644
  
      mnCharSel_803F0DFC.doors[door].sel_icon = (u8) icon_idx;
      if (mnCharSel_803F0DFC.doors[door].sel_icon !=
-@@ -2865,6 +2900,93 @@ static void mnCharSel_SquadReset(int canvas);
+@@ -2865,6 +2904,136 @@ static void mnCharSel_SquadReset(int canvas);
  static bool mnCharSel_SquadTakesXY(int port);
  static bool mnCharSel_SquadTakesLR(int port);
  #endif
@@ -229,9 +233,37 @@ index c084001..380eaee 100644
 +    }
 +}
 +
++/* On a roster page the retail icons are hidden (as an m-ex disc's grid hides them), and shown
++ * again on the retail page; an icon hidden before (a locked character's) stays hidden. */
++static int mu_roster_grid_hidden;
++static u8 mu_roster_icon_was_hidden[25];
++static void mu_roster_css_grid(void)
++{
++    const int want = mnCharSel_804D6CF5 != 1 && mex_select == NULL && mu_roster_css_page() > 0;
++    int k;
++    if (want == mu_roster_grid_hidden || mnCharSel_804D6CC0 == NULL) {
++        return;
++    }
++    for (k = 0; k < 25 && k < CSS_NONE; k++) {
++        HSD_JObj* j = NULL;
++        lb_80011E24(mnCharSel_804D6CC0, &j, icons[k].joint_id_vs, -1);
++        if (j == NULL) {
++            continue;
++        }
++        if (want) {
++            mu_roster_icon_was_hidden[k] = (j->flags & JOBJ_HIDDEN) != 0;
++            HSD_JObjSetFlags(j, JOBJ_HIDDEN);
++        } else if (!mu_roster_icon_was_hidden[k]) {
++            HSD_JObjClearFlags(j, JOBJ_HIDDEN);
++        }
++    }
++    mu_roster_grid_hidden = want;
++}
++
 +static void mu_roster_css_portraits(void)
 +{
 +    int door;
++    mu_roster_css_grid();
 +    if (mnCharSel_804D6CF5 == 1 || mnCharSel_804D6CC0 == NULL) {
 +        return;
 +    }
@@ -257,6 +289,21 @@ index c084001..380eaee 100644
 +/* A token dropped on a roster tile: the tile's base fighter is selected the way its icon would
 + * be, and the roster character recorded for the player (drawn over the base in the match). The
 + * token stays where it was dropped, on the tile. */
++/* The retail icon a roster character's base fighter is picked on (Sheik on Zelda's), CSS_NONE if none. */
++static s32 mnCharSel_RosterBaseIcon(int index)
++{
++    const int base = mu_roster_base_ckind(index);
++    s32 i;
++    for (i = 0; base >= 0 && i < CSS_NONE; i++) {
++        if ((icons[i].char_kind == base || (base == CKind_Seak && icons[i].char_kind == CKind_Zelda)) &&
++            icons[i].state >= 1)
++        {
++            return i;
++        }
++    }
++    return CSS_NONE;
++}
++
 +static bool mnCharSel_SelectRosterTile(u8 door, struct CSSCursorData* cursor, int index)
 +{
 +    const int player = mu_roster_door_player(door);
@@ -293,7 +340,7 @@ index c084001..380eaee 100644
  void mnCharSel_CostumeChange(int door, u32 input)
  {
      u8 prev_costume = mnCharSel_803F0DFC.doors[door].costume;
-@@ -3145,6 +3267,7 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
+@@ -3145,6 +3314,7 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
      int door;
  
  #ifdef MU_NATIVE
@@ -301,7 +348,7 @@ index c084001..380eaee 100644
      if (mu_vs_cpu_hand(cursor)) return;
  #endif
      if (mnCharSel_804D6CB0->match_type == TRAINING_MODE) {
-@@ -3321,6 +3444,12 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
+@@ -3321,6 +3491,12 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
                      }
                  } else
  #endif
@@ -314,43 +361,58 @@ index c084001..380eaee 100644
                  if (26.0f < cursor->xC) {
                      cursor->xC = 26.0f;
                  }
-@@ -3359,6 +3488,17 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
+@@ -3359,6 +3535,16 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
              u8 port = cursor->x4;
              CSSTagData* tag = mnCharSel_803F0E8C[port].data;
              if (tag->state == 0) {
 +#ifdef MU_NATIVE
-+                /* the roster's page tiles turn the page with or without a token in hand */
-+                if (cursor->x5 != 1 && (trigger & HSD_PAD_A) && mnCharSel_804D6CF5 != 1) {
-+                    const int ptile = mu_roster_css_tile_at(cursor->xC, cursor->x10);
-+                    if (ptile == -2 || ptile == -3) {
-+                        mu_roster_css_turn_page(ptile == -2 ? -1 : 1);
-+                        lbAudioAx_800237A8(2, 0x7F, 0x40);
-+                        goto update_display;
-+                    }
++                /* the crossover roster's pages (shim/mu_roster.c): D-pad left / right turn the grid
++                 * between the retail characters and pages of roster characters */
++                if ((trigger & (HSD_PAD_DPADLEFT | HSD_PAD_DPADRIGHT)) && mnCharSel_804D6CF5 != 1 &&
++                    mex_select == NULL && mu_roster_count() > 0)
++                {
++                    mu_roster_css_turn_page((trigger & HSD_PAD_DPADLEFT) ? -1 : 1);
++                    lbAudioAx_800237A8(2, 0x7F, 0x40);
 +                }
 +#endif
                  if (cursor->x5 == 1) {
                      door = cursor->x6;
  #ifdef MU_NATIVE
-@@ -3459,6 +3599,17 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
+@@ -3459,7 +3645,33 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
                                  struct CSSCharModel* m2 =
                                      mnCharSel_804A0BD0[door];
                                  s32 i;
 +#ifdef MU_NATIVE
-+                                if ((trigger & HSD_PAD_A) && mnCharSel_804D6CF5 != 1) {
++                                if (mnCharSel_804D6CF5 != 1 && mu_roster_css_page() > 0) {
++                                    /* a roster page: its characters sit in the grid's slots, the
++                                     * retail icons hidden (no retail hover below) */
++                                    const int rplayer = mu_roster_door_player(door);
 +                                    const int tile = mu_roster_css_tile_at(m2->x8, m2->xC);
-+                                    if (tile == -2 || tile == -3) {
-+                                        mu_roster_css_turn_page(tile == -2 ? -1 : 1);
-+                                        lbAudioAx_800237A8(2, 0x7F, 0x40);
-+                                    } else if (tile >= 0 && mnCharSel_SelectRosterTile(door, cursor, tile)) {
-+                                        goto update_display;
++                                    mu_roster_css_hover(rplayer, -1);
++                                    if (tile >= 0) {
++                                        if (trigger & HSD_PAD_A) {
++                                            if (mnCharSel_SelectRosterTile(door, cursor, tile)) {
++                                                goto update_display;
++                                            }
++                                        } else if (!(trigger & HSD_PAD_B)) {
++                                            const s32 bi = mnCharSel_RosterBaseIcon(tile);
++                                            if (bi < CSS_NONE) {
++                                                mu_roster_css_hover(rplayer, tile);
++                                                mnCharSel_803F0DFC.doors[door].sel_icon = (u8) bi;
++                                                mnCharSel_8025DB34(door);
++                                                goto cancel_or_costume;
++                                            }
++                                        }
 +                                    }
 +                                }
-+#endif
++                                for (i = mnCharSel_804D6CF5 != 1 && mu_roster_css_page() > 0 ? CSS_NONE : 0; i < CSS_NONE; i++) {
++#else
                                  for (i = 0; i < CSS_NONE; i++) {
++#endif
                                      if (m2->x8 > icons[i].bound_l &&
                                          m2->x8 < icons[i].bound_r &&
-@@ -3501,6 +3652,10 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
+                                         m2->xC < icons[i].bound_u &&
+@@ -3501,6 +3713,10 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
                                                                 .doors[door]
                                                                 .sel_icon]
                                                      .char_kind;
@@ -361,7 +423,22 @@ index c084001..380eaee 100644
                                              if (mnCharSel_804D6CF5 == 1) {
                                                  lb_80011E24(
                                                      CSS_ICON_ROOT(mnCharSel_804D6CC0), &sp98,
-@@ -6967,6 +7122,17 @@ icons_done:
+@@ -4486,6 +4702,14 @@ void fn_80262648(HSD_GObj* gobj)
+                     dp++;
+                 }
+ 
++#ifdef MU_NATIVE
++                /* a roster pick's token sits on its roster slot, not inside its base fighter's icon */
++                if (mnCharSel_804D6CF5 != 1 &&
++                    mu_roster_pick_for(mu_roster_door_player(model->x4),
++                                       icons[mnCharSel_803F0DFC.doors[model->x4].sel_icon].char_kind) >= 0)
++                {
++                } else
++#endif
+                 {
+                     f32 x;
+                     f32 margin_x = 1.5f;
+@@ -6967,6 +7191,17 @@ icons_done:
  #endif
                  model->x8 = model->x10 = 3.4f + icons[found].bound_l;
                  model->xC = model->x14 = -3.0f + icons[found].bound_u;
@@ -379,7 +456,7 @@ index c084001..380eaee 100644
              }
          }
      }
-@@ -7077,6 +7243,19 @@ icons_done:
+@@ -7077,6 +7312,26 @@ icons_done:
              GXColor gold = { 0xFF, 0xD7, 0x00, 0x00 };
              HSD_SisLib_803A74F0(td->text, 0, &gold);
          }
@@ -391,6 +468,13 @@ index c084001..380eaee 100644
 +                Vec3 icon_pos;
 +                lb_80011E24(mnCharSel_804D6CC0, &icon_jobj, icons[0].joint_id_vs, -1);
 +                lb_8000B1CC(icon_jobj, NULL, &icon_pos);
++                {
++                    int k;
++                    for (k = 0; k < CSS_NONE; k++) {
++                        mu_roster_css_slot(k, icons[k].bound_l, icons[k].bound_r, icons[k].bound_u, icons[k].bound_d);
++                    }
++                }
++                mu_roster_grid_hidden = 0;   /* a new screen: its icons are all as built */
 +                mu_roster_css_create(ctx, icon_pos.z + 0.5f, 1);
 +            } else {
 +                mu_roster_css_create(ctx, 0.0f, 0);

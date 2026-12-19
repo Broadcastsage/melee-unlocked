@@ -1,10 +1,10 @@
 diff --git a/sourceport/game/shim/mu_roster.c b/sourceport/game/shim/mu_roster.c
 new file mode 100644
-index 0000000..2ab9265
+index 0000000..c119195
 --- /dev/null
 +++ b/sourceport/game/shim/mu_roster.c
-@@ -0,0 +1,546 @@
-+/* Crossover roster: extra characters picked from pages of tiles beside the character select grid.
+@@ -0,0 +1,585 @@
++/* Crossover roster: extra characters picked from pages of the character select grid (D-pad left / right).
 + *
 + * Each roster character plays as a retail fighter (its "base": that fighter's moveset, hitboxes,
 + * hurtboxes and physics, so a match stays a normal Melee match) and is drawn with its own model:
@@ -55,12 +55,12 @@ index 0000000..2ab9265
 +/* Each character's pictures, Mods/Roster/<id>_ui.dat (tools/roster ui.py): "roster_icon_joint", a
 + * textured quad for its tile; "roster_portrait", the picture in the player's box; "roster_stock", its
 + * stock icon. Read on demand into a store of their own (also inside the image), parsed once each. */
-+#define MU_ROSTER_UI_STORE (320u << 10)
-+#define MU_ROSTER_UI_CACHE 24
++#define MU_ROSTER_UI_STORE (512u << 10)
++#define MU_ROSTER_UI_CACHE 64
 +static u8 roster_ui_store[MU_ROSTER_UI_STORE] __attribute__((aligned(32)));
 +static u32 roster_ui_used;
 +static struct {
-+    int index;
++    int index;   /* roster index * 2 + 1 for the icon file, + 0 for the pictures file */
 +    int ok;
 +    HSD_Archive archive;
 +} roster_ui_cache[MU_ROSTER_UI_CACHE];
@@ -124,8 +124,7 @@ index 0000000..2ab9265
 +
 +#define MU_ROSTER_MAX 512
 +#define MU_ROSTER_SLOTS 6
-+#define MU_ROSTER_PER_SIDE 5
-+#define MU_ROSTER_PER_PAGE (2 * MU_ROSTER_PER_SIDE)
++#define MU_ROSTER_PER_PAGE 25   /* the grid's icon slots */
 +
 +typedef struct MuRosterEntry {
 +    char id[48];
@@ -141,7 +140,8 @@ index 0000000..2ab9265
 +static int roster_n = -1;
 +static int roster_pick[MU_ROSTER_SLOTS] = { -1, -1, -1, -1, -1, -1 };
 +static int roster_enabled;   /* the select screen in use is the VS one */
-+static int roster_page;
++static int roster_page;   /* 0 the retail grid, n the n-th page of roster characters */
++static int roster_hover[MU_ROSTER_SLOTS] = { -1, -1, -1, -1, -1, -1 };   /* a held token over a roster slot */
 +
 +/* Two-letter fighter file code -> character kind (CSS order) and fighter kind. */
 +static const struct {
@@ -253,9 +253,9 @@ index 0000000..2ab9265
 +    return roster_n;
 +}
 +
-+static int roster_pages(void)
++static int roster_pages(void)   /* the retail page and the roster's */
 +{
-+    return roster_n <= 0 ? 0 : (roster_n + MU_ROSTER_PER_PAGE - 1) / MU_ROSTER_PER_PAGE;
++    return roster_n <= 0 ? 1 : 1 + (roster_n + MU_ROSTER_PER_PAGE - 1) / MU_ROSTER_PER_PAGE;
 +}
 +
 +/* ---- picks ---- */
@@ -285,7 +285,9 @@ index 0000000..2ab9265
 + * no icon of her own: a roster character on Sheik is shown on Zelda's. */
 +int mu_roster_pick_for(int player, int ckind)
 +{
-+    const int r = mu_roster_pick(player);
++    int r = mu_roster_pick(player);
++    /* while a held token hovers a roster slot, that character is shown (the select screen's preview) */
++    if (roster_enabled && player >= 0 && player < MU_ROSTER_SLOTS && roster_hover[player] >= 0) r = roster_hover[player];
 +    if (r < 0) return -1;
 +    if (roster[r].ckind == ckind || (roster[r].ckind == CKind_Seak && ckind == CKind_Zelda)) return r;
 +    return -1;
@@ -305,20 +307,21 @@ index 0000000..2ab9265
 +}
 +
 +/* A character's pictures file, parsed (NULL when it has none or the store is full). */
-+static HSD_Archive* roster_ui(int index)
++static HSD_Archive* roster_ui_file(int index, int icon)
 +{
 +    char name[64];
 +    u32 at, n;
 +    int i;
 +    if (index < 0 || index >= roster_n) return NULL;
 +    for (i = 0; i < roster_ui_n; i++) {
-+        if (roster_ui_cache[i].index == index) return roster_ui_cache[i].ok ? &roster_ui_cache[i].archive : NULL;
++        if (roster_ui_cache[i].index == index * 2 + icon) return roster_ui_cache[i].ok ? &roster_ui_cache[i].archive : NULL;
 +    }
 +    if (roster_ui_n >= MU_ROSTER_UI_CACHE) return NULL;
 +    i = roster_ui_n++;
-+    roster_ui_cache[i].index = index;
++    roster_ui_cache[i].index = index * 2 + icon;
 +    roster_ui_cache[i].ok = 0;
-+    snprintf(name, sizeof name, "%s_ui.dat", roster[index].id);
++    /* the grid's tile is its own small file (a page loads 25); older folders have it in the pictures file */
++    snprintf(name, sizeof name, icon ? "%s_icon.dat" : "%s_ui.dat", roster[index].id);
 +    at = (roster_ui_used + 31u) & ~31u;
 +    if (at >= MU_ROSTER_UI_STORE) return NULL;
 +    n = roster_read(name, roster_ui_store + at, MU_ROSTER_UI_STORE - at);
@@ -326,6 +329,11 @@ index 0000000..2ab9265
 +    roster_ui_used = at + n;
 +    roster_ui_cache[i].ok = 1;
 +    return &roster_ui_cache[i].archive;
++}
++
++static HSD_Archive* roster_ui(int index)
++{
++    return roster_ui_file(index, 0);
 +}
 +
 +static void* roster_ui_symbol(int index, const char* symbol)
@@ -337,7 +345,8 @@ index 0000000..2ab9265
 +/* The picture for a player's box on the select screen: their roster pick's, or NULL. */
 +HSD_ImageDesc* mu_roster_portrait(int player)
 +{
-+    const int r = mu_roster_pick(player);
++    int r = mu_roster_pick(player);
++    if (roster_enabled && player >= 0 && player < MU_ROSTER_SLOTS && roster_hover[player] >= 0) r = roster_hover[player];
 +    return r >= 0 ? roster_ui_symbol(r, "roster_portrait") : NULL;
 +}
 +
@@ -371,38 +380,48 @@ index 0000000..2ab9265
 +    return file;
 +}
 +
-+/* ---- the select screen's tiles ----
-+ * Five tiles in each strip beside the grid (x -34.8 .. -31.4 and 30.6 .. 34.7, from y 20 down to
-+ * -0.6, the icon rows' span), and under each strip a page tile: left goes back, right goes on. */
-+#define TILE_L_L (-34.9f)
-+#define TILE_L_R (-31.0f)
-+#define TILE_R_L 30.7f
-+#define TILE_R_R 34.6f
-+#define TILE_TOP 20.0f
-+#define TILE_H 3.42f
-+#define TILE_GAP 0.75f
-+#define PAGE_U (-1.0f)
-+#define PAGE_D (-3.8f)
++/* ---- the select screen's pages ----
++ * Page 0 is the retail grid. Each page after it puts up to 25 roster characters in the grid's own 25
++ * icon slots (their bounds given by mncharsel.c), the retail icons hidden meanwhile (mncharsel.c's
++ * mu_roster_css_grid). The D-pad's left / right turn the page; a label in the grid's free bottom-left
++ * slot says which. */
 +#define TILE_FONT_X 0.022f
 +#define TILE_FONT_Y 0.024f
-+
-+static HSD_Text* tile_text[MU_ROSTER_PER_PAGE + 2];
++#define TILE_HALF 3.2f
++static float slot_l[MU_ROSTER_PER_PAGE], slot_r[MU_ROSTER_PER_PAGE];
++static float slot_u[MU_ROSTER_PER_PAGE], slot_d[MU_ROSTER_PER_PAGE];
++static int slot_n;
++static HSD_Text* tile_text[MU_ROSTER_PER_PAGE];
 +static HSD_GObj* tile_icon[MU_ROSTER_PER_PAGE];
++static HSD_Text* page_text;
 +static float tile_z;
 +
-+static void tile_rect(int t, float* l, float* r, float* u, float* d)
++void mu_roster_css_slot(int slot, float l, float r, float u, float d)
 +{
-+    if (t >= MU_ROSTER_PER_PAGE) {   /* page tiles */
-+        *l = t == MU_ROSTER_PER_PAGE ? TILE_L_L : TILE_R_L;
-+        *r = t == MU_ROSTER_PER_PAGE ? TILE_L_R : TILE_R_R;
-+        *u = PAGE_U;
-+        *d = PAGE_D;
-+        return;
-+    }
-+    *l = t < MU_ROSTER_PER_SIDE ? TILE_L_L : TILE_R_L;
-+    *r = t < MU_ROSTER_PER_SIDE ? TILE_L_R : TILE_R_R;
-+    *u = TILE_TOP - (float) (t % MU_ROSTER_PER_SIDE) * (TILE_H + TILE_GAP);
-+    *d = *u - TILE_H;
++    if (slot < 0 || slot >= MU_ROSTER_PER_PAGE) return;
++    slot_l[slot] = l; slot_r[slot] = r; slot_u[slot] = u; slot_d[slot] = d;
++    if (slot + 1 > slot_n) slot_n = slot + 1;
++}
++
++/* Where an icon is drawn in its slot: the end columns' bounds are narrower than the icons (5.6 and
++ * 5.8 against 7 apart), so their centres are found from the inner edge. */
++static void slot_centre(int t, float* x, float* y)
++{
++    const float l = slot_l[t], r = slot_r[t];
++    *x = r - l < 6.5f ? (l < 0.0f ? r - 3.5f : l + 3.5f) : (l + r) * 0.5f;
++    *y = (slot_u[t] + slot_d[t]) * 0.5f;
++}
++
++/* The roster character in a slot of the page shown, -1 for none. */
++static int slot_roster(int t)
++{
++    const int r = (roster_page - 1) * MU_ROSTER_PER_PAGE + t;
++    return roster_page > 0 && t >= 0 && t < slot_n && r < roster_n ? r : -1;
++}
++
++int mu_roster_css_page(void)
++{
++    return roster_enabled && roster_n > 0 ? roster_page : 0;
 +}
 +
 +static void tiles_label(void)
@@ -410,32 +429,36 @@ index 0000000..2ab9265
 +    int t;
 +    char buf[24];
 +    for (t = 0; t < MU_ROSTER_PER_PAGE; t++) {
-+        const int r = roster_page * MU_ROSTER_PER_PAGE + t;
-+        if (tile_text[t] == NULL) continue;
-+        HSD_SisLib_803A70A0(tile_text[t], 0, (char*) (r < roster_n ? roster[r].line1 : " "));
-+        HSD_SisLib_803A70A0(tile_text[t], 1, (char*) (r < roster_n ? roster[r].line2 : " "));
-+        tile_text[t]->hidden = r >= roster_n;
-+    }
-+    /* the page's pictures: each tile's icon from its character's file, the name box where it has none */
-+    for (t = 0; t < MU_ROSTER_PER_PAGE; t++) {
 +        if (tile_icon[t] != NULL) {
 +            HSD_GObjFree(tile_icon[t]);
 +            tile_icon[t] = NULL;
 +        }
 +    }
 +    roster_ui_reset();
-+    for (t = 0; t < MU_ROSTER_PER_PAGE; t++) {
-+        const int r = roster_page * MU_ROSTER_PER_PAGE + t;
-+        HSD_Joint* joint = r < roster_n ? roster_ui_symbol(r, "roster_icon_joint") : NULL;
++    for (t = 0; t < slot_n; t++) {
++        const int r = slot_roster(t);
++        HSD_Joint* joint;
 +        HSD_JObj* jobj;
 +        HSD_GObj* gobj;
-+        float l, rr, u, d;
-+        if (joint == NULL || tile_text[t] == NULL) continue;
++        float x, y;
++        if (tile_text[t] == NULL) continue;
++        HSD_SisLib_803A70A0(tile_text[t], 0, (char*) (r >= 0 ? roster[r].line1 : " "));
++        HSD_SisLib_803A70A0(tile_text[t], 1, (char*) (r >= 0 ? roster[r].line2 : " "));
++        tile_text[t]->hidden = r < 0;
++        if (r < 0) continue;
++        /* the tile's picture, from the character's icon file (its pictures file in older folders);
++         * the name box where it has none */
++        {
++            HSD_Archive* a = roster_ui_file(r, 1);
++            if (a == NULL) a = roster_ui(r);
++            joint = a != NULL ? HSD_ArchiveGetPublicAddress(a, "roster_icon_joint") : NULL;
++        }
++        if (joint == NULL) continue;
 +        jobj = HSD_JObjLoadJoint(joint);
 +        if (jobj == NULL) continue;
-+        tile_rect(t, &l, &rr, &u, &d);
-+        jobj->translate.x = (l + rr) * 0.5f;
-+        jobj->translate.y = (u + d) * 0.5f;
++        slot_centre(t, &x, &y);
++        jobj->translate.x = x;
++        jobj->translate.y = y;
 +        jobj->translate.z = tile_z;
 +        HSD_JObjSetMtxDirty(jobj);
 +        gobj = GObj_Create(4, 5, 0x80);
@@ -444,9 +467,14 @@ index 0000000..2ab9265
 +        tile_icon[t] = gobj;
 +        tile_text[t]->hidden = 1;
 +    }
-+    snprintf(buf, sizeof buf, "%d/%d", roster_page + 1, roster_pages());
-+    if (tile_text[MU_ROSTER_PER_PAGE] != NULL) HSD_SisLib_803A70A0(tile_text[MU_ROSTER_PER_PAGE], 1, buf);
-+    if (tile_text[MU_ROSTER_PER_PAGE + 1] != NULL) HSD_SisLib_803A70A0(tile_text[MU_ROSTER_PER_PAGE + 1], 1, buf);
++    if (page_text != NULL) {
++        if (roster_page == 0) {
++            snprintf(buf, sizeof buf, "MELEE");
++        } else {
++            snprintf(buf, sizeof buf, "PAGE %d/%d", roster_page, roster_pages() - 1);
++        }
++        HSD_SisLib_803A70A0(page_text, 0, buf);
++    }
 +}
 +
 +/* After the name tags are made (mnCharSel_802640A0), in the same text context, at the icon grid's
@@ -456,70 +484,71 @@ index 0000000..2ab9265
 +    int t;
 +    memset(tile_text, 0, sizeof tile_text);
 +    memset(tile_icon, 0, sizeof tile_icon);   /* the screen before freed its objects with it */
++    page_text = NULL;
 +    tile_z = z;
 +    roster_ui_reset();
++    for (t = 0; t < MU_ROSTER_SLOTS; t++) roster_hover[t] = -1;
 +    mu_roster_set_enabled(vs && !mu_online_active());
 +    if (!roster_enabled || mu_roster_count() <= 0) return;
 +    if (roster_page >= roster_pages()) roster_page = 0;
-+    for (t = 0; t < MU_ROSTER_PER_PAGE + 2; t++) {
-+        float l, r, u, d, box_w, box_h;
-+        HSD_Text* text;
-+        if (t >= MU_ROSTER_PER_PAGE && roster_pages() < 2) break;
-+        text = HSD_SisLib_803A6754(0, ctx);
++    for (t = 0; t < slot_n; t++) {
++        float x, y, box;
++        HSD_Text* text = HSD_SisLib_803A6754(0, ctx);
 +        if (text == NULL) return;
-+        tile_rect(t, &l, &r, &u, &d);
-+        box_w = (r - l) / TILE_FONT_X;
-+        box_h = (u - d) / TILE_FONT_Y;
++        slot_centre(t, &x, &y);
++        box = 2.0f * TILE_HALF;
 +        /* Text space is the select screen's with y flipped; the background spans pos .. pos + box * font. */
-+        text->pos_x = l;
-+        text->pos_y = -u;
++        text->pos_x = x - TILE_HALF;
++        text->pos_y = -(y + TILE_HALF);
 +        text->pos_z = z;
 +        text->font_size.x = TILE_FONT_X;
 +        text->font_size.y = TILE_FONT_Y;
-+        text->box_size_x = box_w;
-+        text->box_size_y = box_h;
-+        if (t >= MU_ROSTER_PER_PAGE) {
-+            text->bg_color.r = 90; text->bg_color.g = 40; text->bg_color.b = 20;
-+        } else {
-+            text->bg_color.r = 20; text->bg_color.g = 45; text->bg_color.b = 95;
-+        }
-+        text->bg_color.a = 255;
++        text->box_size_x = box / TILE_FONT_X;
++        text->box_size_y = box / TILE_FONT_Y;
++        text->bg_color.r = 20; text->bg_color.g = 45; text->bg_color.b = 95; text->bg_color.a = 255;
 +        text->text_color.r = 255; text->text_color.g = 255; text->text_color.b = 255; text->text_color.a = 255;
 +        text->x4C = 0;   /* no depth test: nothing in the screen's model hides a tile */
 +        text->default_kerning = 1;
 +        text->default_fitting = 1;
 +        text->default_alignment = 1;   /* centred on the x below */
-+        if (t == MU_ROSTER_PER_PAGE) {
-+            HSD_SisLib_803A6B98(text, box_w * 0.5f, box_h * 0.12f, "< PAGE");
-+        } else if (t == MU_ROSTER_PER_PAGE + 1) {
-+            HSD_SisLib_803A6B98(text, box_w * 0.5f, box_h * 0.12f, "PAGE >");
-+        } else {
-+            HSD_SisLib_803A6B98(text, box_w * 0.5f, box_h * 0.08f, " ");
-+        }
-+        HSD_SisLib_803A6B98(text, box_w * 0.5f, box_h * 0.52f, " ");
++        HSD_SisLib_803A6B98(text, text->box_size_x * 0.5f, text->box_size_y * 0.30f, " ");
++        HSD_SisLib_803A6B98(text, text->box_size_x * 0.5f, text->box_size_y * 0.55f, " ");
++        text->hidden = 1;
 +        tile_text[t] = text;
++    }
++    /* the page label, in the grid's free slot left of the bottom row */
++    {
++        HSD_Text* text = HSD_SisLib_803A6754(0, ctx);
++        if (text != NULL) {
++            const float l = -30.6f, u = 5.4f, w = 6.2f, h = 5.8f, fx = 0.03f, fy = 0.034f;
++            text->pos_x = l;
++            text->pos_y = -u;
++            text->pos_z = z;
++            text->font_size.x = fx;
++            text->font_size.y = fy;
++            text->box_size_x = w / fx;
++            text->box_size_y = h / fy;
++            text->bg_color.r = 14; text->bg_color.g = 22; text->bg_color.b = 48; text->bg_color.a = 220;
++            text->text_color.r = 255; text->text_color.g = 255; text->text_color.b = 255; text->text_color.a = 255;
++            text->x4C = 0;
++            text->default_kerning = 1;
++            text->default_fitting = 1;
++            text->default_alignment = 1;
++            HSD_SisLib_803A6B98(text, text->box_size_x * 0.5f, text->box_size_y * 0.22f, " ");
++            HSD_SisLib_803A6B98(text, text->box_size_x * 0.5f, text->box_size_y * 0.62f, "< D-PAD >");
++            page_text = text;
++        }
 +    }
 +    tiles_label();
 +}
 +
-+/* The tile under a point of the select screen: 0.. a character tile of this page, -2 the page
-+ * back, -3 the page on, -1 none. */
++/* The roster character in the grid slot under a point, on a roster page; -1 for none. */
 +int mu_roster_css_tile_at(float x, float y)
 +{
 +    int t;
-+    if (!roster_enabled || roster_n <= 0) return -1;
-+    for (t = 0; t < MU_ROSTER_PER_PAGE + 2; t++) {
-+        float l, r, u, d;
-+        if (tile_text[t] == NULL) continue;
-+        tile_rect(t, &l, &r, &u, &d);
-+        /* the strips' outer edges run to the screen's edge, and the page tiles take a margin */
-+        if (l < 0.0f) l = -60.0f; else r = 60.0f;
-+        if (t >= MU_ROSTER_PER_PAGE) { u += 0.6f; d -= 1.2f; }
-+        if (x > l && x < r && y < u && y > d) {
-+            if (t == MU_ROSTER_PER_PAGE) return -2;
-+            if (t == MU_ROSTER_PER_PAGE + 1) return -3;
-+            return roster_page * MU_ROSTER_PER_PAGE + t < roster_n ? roster_page * MU_ROSTER_PER_PAGE + t : -1;
-+        }
++    if (!roster_enabled || roster_n <= 0 || roster_page <= 0) return -1;
++    for (t = 0; t < slot_n; t++) {
++        if (x > slot_l[t] && x < slot_r[t] && y < slot_u[t] && y > slot_d[t]) return slot_roster(t);
 +    }
 +    return -1;
 +}
@@ -527,15 +556,23 @@ index 0000000..2ab9265
 +void mu_roster_css_turn_page(int dir)
 +{
 +    const int n = roster_pages();
-+    if (n < 2) return;
++    int p;
++    if (!roster_enabled || n < 2) return;
 +    roster_page = (roster_page + dir + n) % n;
++    for (p = 0; p < MU_ROSTER_SLOTS; p++) roster_hover[p] = -1;
 +    tiles_label();
++}
++
++void mu_roster_css_hover(int player, int index)
++{
++    if (player >= 0 && player < MU_ROSTER_SLOTS) roster_hover[player] = index >= 0 && index < roster_n ? index : -1;
 +}
 +
 +void mu_roster_css_pick(int player, int index)
 +{
 +    if (player < 0 || player >= MU_ROSTER_SLOTS || index < 0 || index >= roster_n) return;
 +    roster_pick[player] = index;
++    roster_hover[player] = -1;
 +    OSReport("roster: player %d picks %s (%s)\n", player + 1, roster[index].name, roster[index].id);
 +}
 +
@@ -544,10 +581,12 @@ index 0000000..2ab9265
 +{
 +    const int r = player >= 0 && player < MU_ROSTER_SLOTS ? roster_pick[player] : -1;
 +    float l, rr, u, d;
-+    if (!roster_enabled || r < 0 || r / MU_ROSTER_PER_PAGE != roster_page) return 0;
-+    tile_rect(r % MU_ROSTER_PER_PAGE, &l, &rr, &u, &d);
-+    *x = 1.0f + l;
-+    *y = -1.5f + u;
++    if (!roster_enabled || r < 0 || r / MU_ROSTER_PER_PAGE + 1 != roster_page) return 0;
++    l = slot_l[r % MU_ROSTER_PER_PAGE]; rr = slot_r[r % MU_ROSTER_PER_PAGE];
++    u = slot_u[r % MU_ROSTER_PER_PAGE]; d = slot_d[r % MU_ROSTER_PER_PAGE];
++    (void) rr; (void) d;
++    *x = 3.4f + l;   /* where the game puts a token on an icon */
++    *y = -3.0f + u;
 +    return 1;
 +}
 diff --git a/sourceport/game/shim/mu_skin_visual.c b/sourceport/game/shim/mu_skin_visual.c
