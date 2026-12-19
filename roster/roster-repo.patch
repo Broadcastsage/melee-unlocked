@@ -1,9 +1,9 @@
 diff --git a/sourceport/game/shim/mu_roster.c b/sourceport/game/shim/mu_roster.c
 new file mode 100644
-index 0000000..2d3096e
+index 0000000..2ab9265
 --- /dev/null
 +++ b/sourceport/game/shim/mu_roster.c
-@@ -0,0 +1,543 @@
+@@ -0,0 +1,546 @@
 +/* Crossover roster: extra characters picked from pages of tiles beside the character select grid.
 + *
 + * Each roster character plays as a retail fighter (its "base": that fighter's moveset, hitboxes,
@@ -512,6 +512,9 @@ index 0000000..2d3096e
 +        float l, r, u, d;
 +        if (tile_text[t] == NULL) continue;
 +        tile_rect(t, &l, &r, &u, &d);
++        /* the strips' outer edges run to the screen's edge, and the page tiles take a margin */
++        if (l < 0.0f) l = -60.0f; else r = 60.0f;
++        if (t >= MU_ROSTER_PER_PAGE) { u += 0.6f; d -= 1.2f; }
 +        if (x > l && x < r && y < u && y > d) {
 +            if (t == MU_ROSTER_PER_PAGE) return -2;
 +            if (t == MU_ROSTER_PER_PAGE + 1) return -3;

@@ -127,7 +127,7 @@ index 4f8c617..2d1d9e4 100644
  
  static inline struct IfStockUserData* ifStock_802F89F8_get_data(HSD_GObj* gobj)
 diff --git a/src/melee/mn/mncharsel.c b/src/melee/mn/mncharsel.c
-index c084001..fb20e75 100644
+index c084001..380eaee 100644
 --- a/src/melee/mn/mncharsel.c
 +++ b/src/melee/mn/mncharsel.c
 @@ -542,6 +542,22 @@ static void mu_te_css_frame(void)
@@ -307,14 +307,32 @@ index c084001..fb20e75 100644
  #endif
 +                if (mnCharSel_804D6CF5 != 1 && mu_roster_css_tile_at(-33.0f, 18.0f) != -1) {
 +                    /* the roster tiles in the right strip are reachable (shim/mu_roster.c) */
-+                    if (31.5f < cursor->xC) {
-+                        cursor->xC = 31.5f;
++                    if (33.8f < cursor->xC) {
++                        cursor->xC = 33.8f;
 +                    }
 +                } else
                  if (26.0f < cursor->xC) {
                      cursor->xC = 26.0f;
                  }
-@@ -3459,6 +3588,17 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
+@@ -3359,6 +3488,17 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
+             u8 port = cursor->x4;
+             CSSTagData* tag = mnCharSel_803F0E8C[port].data;
+             if (tag->state == 0) {
++#ifdef MU_NATIVE
++                /* the roster's page tiles turn the page with or without a token in hand */
++                if (cursor->x5 != 1 && (trigger & HSD_PAD_A) && mnCharSel_804D6CF5 != 1) {
++                    const int ptile = mu_roster_css_tile_at(cursor->xC, cursor->x10);
++                    if (ptile == -2 || ptile == -3) {
++                        mu_roster_css_turn_page(ptile == -2 ? -1 : 1);
++                        lbAudioAx_800237A8(2, 0x7F, 0x40);
++                        goto update_display;
++                    }
++                }
++#endif
+                 if (cursor->x5 == 1) {
+                     door = cursor->x6;
+ #ifdef MU_NATIVE
+@@ -3459,6 +3599,17 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
                                  struct CSSCharModel* m2 =
                                      mnCharSel_804A0BD0[door];
                                  s32 i;
@@ -332,7 +350,7 @@ index c084001..fb20e75 100644
                                  for (i = 0; i < CSS_NONE; i++) {
                                      if (m2->x8 > icons[i].bound_l &&
                                          m2->x8 < icons[i].bound_r &&
-@@ -3501,6 +3641,10 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
+@@ -3501,6 +3652,10 @@ void mnCharSel_CursorThink(HSD_GObj* gobj)
                                                                 .doors[door]
                                                                 .sel_icon]
                                                      .char_kind;
@@ -343,7 +361,7 @@ index c084001..fb20e75 100644
                                              if (mnCharSel_804D6CF5 == 1) {
                                                  lb_80011E24(
                                                      CSS_ICON_ROOT(mnCharSel_804D6CC0), &sp98,
-@@ -6967,6 +7111,17 @@ icons_done:
+@@ -6967,6 +7122,17 @@ icons_done:
  #endif
                  model->x8 = model->x10 = 3.4f + icons[found].bound_l;
                  model->xC = model->x14 = -3.0f + icons[found].bound_u;
@@ -361,7 +379,7 @@ index c084001..fb20e75 100644
              }
          }
      }
-@@ -7077,6 +7232,19 @@ icons_done:
+@@ -7077,6 +7243,19 @@ icons_done:
              GXColor gold = { 0xFF, 0xD7, 0x00, 0x00 };
              HSD_SisLib_803A74F0(td->text, 0, &gold);
          }
