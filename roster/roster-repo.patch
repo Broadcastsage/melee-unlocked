@@ -1,62 +1,9 @@
-diff --git a/port/app/source_host.cpp b/port/app/source_host.cpp
-index 338a881..c0f5a38 100644
---- a/port/app/source_host.cpp
-+++ b/port/app/source_host.cpp
-@@ -5557,10 +5557,47 @@ int32_t h_player_tag(int32_t slot, char* out, int32_t cap) {
-   return kind;
- }
- 
-+// Crossover roster (sourceport/game/shim/mu_roster.c): "roster:<file>" is a file of Mods/Roster beside the
-+// game, read whole: roster.txt (the list) and each character's model, <id>.dat, drawn over its base fighter.
-+static std::shared_ptr<const std::vector<uint8_t>> roster_file(const char* rel) {
-+  if (!rel || !*rel || std::strstr(rel, "..") || std::strchr(rel, '/') || std::strchr(rel, '\\') || std::strchr(rel, ':'))
-+    return nullptr;
-+#ifdef _WIN32
-+  wchar_t mod_buf[32768];
-+  const DWORD mn = GetModuleFileNameW(nullptr, mod_buf, (DWORD)_countof(mod_buf));
-+  if (!mn || mn >= _countof(mod_buf)) return nullptr;
-+  const std::filesystem::path p =
-+      std::filesystem::path(std::wstring(mod_buf, mn)).parent_path() / L"Mods" / L"Roster" / std::filesystem::u8path(rel);
-+#else
-+  const std::filesystem::path p = std::filesystem::path("Mods") / "Roster" / std::filesystem::u8path(rel);
-+#endif
-+  std::error_code ec;
-+  const auto n = std::filesystem::file_size(p, ec);
-+  if (ec || n == 0 || n > (64u << 20)) {
-+    host::log("roster: %s not found in Mods/Roster", rel);
-+    return nullptr;
-+  }
-+  std::FILE* f = nullptr;
-+#ifdef _WIN32
-+  f = _wfopen(p.c_str(), L"rb");
-+#else
-+  f = std::fopen(p.c_str(), "rb");
-+#endif
-+  if (!f) return nullptr;
-+  auto data = std::make_shared<std::vector<uint8_t>>((size_t)n);
-+  const size_t got = std::fread(data->data(), 1, (size_t)n, f);
-+  std::fclose(f);
-+  if (got != (size_t)n) return nullptr;
-+  if (data->size() < 0x20) data->resize(0x20, 0);   // a short list: the area takes 32 bytes at least
-+  return data;
-+}
-+
- uint32_t h_costume_visual(const char* dat_name, uint32_t* size) {
-   if (size) *size = 0;
-   if (!dat_name || !size) return 0;
--  auto bytes = host::cosmetics::costume_visual(std::string(dat_name, strnlen(dat_name, 64)));
-+  std::shared_ptr<const std::vector<uint8_t>> bytes;
-+  if (std::strncmp(dat_name, "roster:", 7) == 0) bytes = roster_file(dat_name + 7);
-+  else bytes = host::cosmetics::costume_visual(std::string(dat_name, strnlen(dat_name, 64)));
-   // A mod disc's own costume, while the online view plays the disc's standard one (g_pack_costume_visual).
-   if (!bytes && mods::status().retail_view) {
-     std::string key(dat_name, strnlen(dat_name, 64));
 diff --git a/sourceport/game/shim/mu_roster.c b/sourceport/game/shim/mu_roster.c
 new file mode 100644
-index 0000000..664098d
+index 0000000..094240d
 --- /dev/null
 +++ b/sourceport/game/shim/mu_roster.c
-@@ -0,0 +1,337 @@
+@@ -0,0 +1,401 @@
 +/* Crossover roster: extra characters picked from pages of tiles beside the character select grid.
 + *
 + * Each roster character plays as a retail fighter (its "base": that fighter's moveset, hitboxes,
@@ -66,7 +13,8 @@ index 0000000..664098d
 + *
 + * The list is Mods/Roster/roster.txt, one character per line:  id|Name|Base
 + * where Base is the base fighter's two-letter file code (Ca, Fx, Ms, Sk, ...). Lines starting with #
-+ * are comments. The host reads both files (source_host.cpp, h_costume_visual "roster:<file>").
++ * are comments. The files are read here, beside the running game (no host support needed): each model
++ * goes into a store inside the game library's own image, which is in the memory GX draws from.
 + *
 + * Offline VS only: online play, 1P modes and replays never see a roster pick. */
 +#include <string.h>
@@ -78,8 +26,71 @@ index 0000000..664098d
 +#include <sysdolphin/baselib/sislib.h>
 +
 +int snprintf(char* dst, __SIZE_TYPE__ size, const char* format, ...);
-+unsigned int mu_costume_visual(const char* dat_name, unsigned int* size);
 +int mu_online_active(void);
++/* The CRT's stdio under other names: the decomp declares its own FILE (as shim/mu_replay.c does). */
++void* mu_crt_fopen(const char* path, const char* mode) __asm__("fopen");
++__SIZE_TYPE__ mu_crt_fread(void* p, __SIZE_TYPE__ size, __SIZE_TYPE__ n, void* f) __asm__("fread");
++int mu_crt_fclose(void* f) __asm__("fclose");
++#ifdef _WIN32
++__declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void* module, char* name, unsigned long size);
++#endif
++
++/* The models drawn this scene. The game library's image sits right after MEM1 inside the 64 MB GX
++ * reads from (host: "MEM1 and the game image after it"), so a model parsed here draws as it is.
++ * Its size keeps the image under that limit (the CI build checks); four ~450 KB models fit. */
++#define MU_ROSTER_STORE (2816u << 10)
++static u8 roster_store[MU_ROSTER_STORE] __attribute__((aligned(32)));
++static u32 roster_store_used;
++static char roster_text[32768];
++
++/* Mods/Roster/<name> beside the game, read whole into dst (at most cap bytes); its length, or 0. */
++static u32 roster_read(const char* name, void* dst, u32 cap)
++{
++    char path[1024];
++    void* f;
++    u32 n = 0;
++    __SIZE_TYPE__ got;
++#ifdef _WIN32
++    unsigned long len = GetModuleFileNameA(NULL, path, sizeof path - 64);
++    while (len > 0 && path[len - 1] != '\\' && path[len - 1] != '/') len--;
++    if (len == 0 || len + strlen(name) + 16 >= sizeof path) return 0;
++    snprintf(path + len, sizeof path - len, "Mods\\Roster\\%s", name);
++#else
++    snprintf(path, sizeof path, "Mods/Roster/%s", name);
++#endif
++    f = mu_crt_fopen(path, "rb");
++    if (f == NULL) return 0;
++    while (n < cap && (got = mu_crt_fread((u8*) dst + n, 1, cap - n, f)) > 0) n += (u32) got;
++    if (n == cap) {   /* more than fits: refused, not cut */
++        u8 extra;
++        if (mu_crt_fread(&extra, 1, 1, f) == 1) n = 0;
++    }
++    mu_crt_fclose(f);
++    return n;
++}
++
++void mu_roster_store_reset(void)
++{
++    roster_store_used = 0;
++}
++
++/* A roster model read into the store for this scene, NULL when missing or when the store is full. */
++void* mu_roster_load_file(const char* name, unsigned int* size)
++{
++    const u32 at = (roster_store_used + 31u) & ~31u;
++    u32 n;
++    *size = 0;
++    if (at >= MU_ROSTER_STORE) return NULL;
++    n = roster_read(name, roster_store + at, MU_ROSTER_STORE - at);
++    if (n < 0x20) {
++        OSReport("roster: Mods/Roster/%s missing, or no room left for it this match (%u KB used)\n", name,
++                 (unsigned) (at >> 10));
++        return NULL;
++    }
++    roster_store_used = at + n;
++    *size = n;
++    return roster_store + at;
++}
 +
 +#define MU_ROSTER_MAX 512
 +#define MU_ROSTER_SLOTS 6
@@ -148,16 +159,16 @@ index 0000000..664098d
 +
 +static void roster_load(void)
 +{
-+    unsigned int size = 0, at;
++    u32 size;
 +    const char *p, *end;
 +    if (roster_n >= 0) return;
 +    roster_n = 0;
-+    at = mu_costume_visual("roster:roster.txt", &size);
-+    if (at == 0 || size == 0) {
++    size = roster_read("roster.txt", roster_text, sizeof roster_text);
++    if (size == 0) {
 +        OSReport("roster: no Mods/Roster/roster.txt\n");
 +        return;
 +    }
-+    p = (const char*) (mu_uptr) at;
++    p = roster_text;
 +    end = p + size;
 +    while (p < end && roster_n < MU_ROSTER_MAX) {
 +        const char* eol = p;
@@ -240,14 +251,14 @@ index 0000000..664098d
 +    return index >= 0 && index < roster_n ? roster[index].name : "";
 +}
 +
-+/* The model file a fighter is drawn with, "roster:<id>.dat", or NULL: only the player's picked
++/* The model file a fighter is drawn with, "<id>.dat", or NULL: only the player's picked
 + * roster character, only on its base fighter (Zelda after Sheik transforms, for one, is not). */
 +const char* mu_roster_skin_file(int player, int ftkind)
 +{
 +    static char file[64];
 +    const int r = mu_roster_pick(player);
 +    if (r < 0 || roster[r].ftkind != ftkind) return NULL;
-+    snprintf(file, sizeof file, "roster:%s.dat", roster[r].id);
++    snprintf(file, sizeof file, "%s.dat", roster[r].id);
 +    return file;
 +}
 +
@@ -395,10 +406,10 @@ index 0000000..664098d
 +    return 1;
 +}
 diff --git a/sourceport/game/shim/mu_skin_visual.c b/sourceport/game/shim/mu_skin_visual.c
-index 7db782d..510ffee 100644
+index 7db782d..97d2663 100644
 --- a/sourceport/game/shim/mu_skin_visual.c
 +++ b/sourceport/game/shim/mu_skin_visual.c
-@@ -87,6 +87,13 @@ typedef struct MuSkinFighter {
+@@ -87,6 +87,15 @@ typedef struct MuSkinFighter {
  static MuSkinCostume skin_costumes[MU_SKIN_KINDS][MU_SKIN_COSTUMES];
  static MuSkinFighter skin_fighters[MU_SKIN_FIGHTERS];
  
@@ -406,36 +417,40 @@ index 7db782d..510ffee 100644
 + * offline the way a skin is drawn online. Loaded once per scene and player, when the fighter is made. */
 +#define MU_ROSTER_SKIN_SLOTS 6
 +const char* mu_roster_skin_file(int player, int ftkind);
++void* mu_roster_load_file(const char* name, unsigned int* size);
++void mu_roster_store_reset(void);
 +static MuSkinCostume roster_costumes[MU_ROSTER_SKIN_SLOTS];
 +static char roster_loaded[MU_ROSTER_SKIN_SLOTS][64];
 +
  /* shim/mu_entry.c: the host's MuHostApi.costume_visual and costume_visual_reset (version 36). */
  unsigned int mu_costume_visual(const char* dat_name, unsigned int* size);
  void mu_costume_visual_reset(void);
-@@ -176,6 +183,8 @@ static void skin_costume_load(int kind, int costume, const char* dat_name, const
+@@ -176,6 +185,9 @@ static void skin_costume_load(int kind, int costume, const char* dat_name, const
   * are now other objects. */
  void mu_skin_costume_clear_all(void)
  {
 +    memset(roster_costumes, 0, sizeof(roster_costumes));
 +    memset(roster_loaded, 0, sizeof(roster_loaded));
++    mu_roster_store_reset();
      memset(skin_costumes, 0, sizeof(skin_costumes));
      memset(skin_fighters, 0, sizeof(skin_fighters));
      mu_costume_visual_reset();
-@@ -263,10 +272,54 @@ void mu_skin_fighter_create(HSD_GObj* gobj)
+@@ -263,10 +275,55 @@ void mu_skin_fighter_create(HSD_GObj* gobj)
      *HSD_RandSeedPtr = seed;
  }
  
 +extern Fighter_CostumeStrings* ftData_803C2360[];
 +
 +/* The roster character's model for this fighter, NULL when its player picked none (or not this
-+ * fighter). The file comes from the host into the skins' area, parsed there as a costume of the
-+ * base fighter, its joint found by the costume's own name (or a colour sibling's, skin_symbol). */
++ * fighter). Mods/Roster/<id>.dat is read into the roster store (shim/mu_roster.c) and parsed there as
++ * a costume of the base fighter, its joint found by the costume's own name (or a sibling's, skin_symbol). */
 +static MuSkinCostume* roster_costume(Fighter* fp)
 +{
 +    const int slot = fp->player_idx;
 +    const char* file;
 +    MuSkinCostume* c;
-+    unsigned int size = 0, at;
++    unsigned int size = 0;
++    void* at;
 +    if (slot >= MU_ROSTER_SKIN_SLOTS || fp->kind < 0 || fp->kind >= MU_SKIN_KINDS) {
 +        return NULL;
 +    }
@@ -449,8 +464,8 @@ index 7db782d..510ffee 100644
 +    }
 +    memset(c, 0, sizeof(*c));
 +    strncpy(roster_loaded[slot], file, sizeof(roster_loaded[slot]) - 1);
-+    at = mu_costume_visual(file, &size);
-+    if (at == 0 || size < 0x20 || HSD_ArchiveParse(&c->archive, (u8*) (mu_uptr) at, size) != 0) {
++    at = mu_roster_load_file(file, &size);
++    if (at == NULL || size < 0x20 || HSD_ArchiveParse(&c->archive, (u8*) at, size) != 0) {
 +        OSReport("roster: %s could not be loaded; the fighter's own costume shows\n", file);
 +        memset(c, 0, sizeof(*c));
 +        return NULL;
